@@ -1,0 +1,218 @@
+# Build, test and release this extension.
+#
+# Every pull request is linted and tested on macOS, the one platform it supports.
+# Every push to main is published as a GitHub release. The main branch ruleset only accepts
+# changes through pull requests, so a push to main is a pull request that was already linted and
+# tested here: the push run goes straight to packaging and the release instead of running lint
+# and test again. Run the workflow by hand (workflow_dispatch) to lint and test any branch.
+#
+#   lint     bash -n and shellcheck, and a package build (pull requests and manual runs)
+#   test     the tests, the package and the examples against it, on each platform (pull
+#            requests and manual runs)
+#   release  builds the zip and publishes the release (pushes to main)
+#
+# The release assets:
+#
+#   <name>.zip (+ .sha256)    the modules, SPEC.md, silica.bom, the CBOM, README.md and LICENSE, built by
+#                             tools/package.sh. `silica install <name>` unpacks it into a
+#                             project's ./ext/<name>/.
+#   SPEC.md                   the specification, attached on its own as well
+#   extension-template.zip    only in the template repository (extension-example): the whole
+#                             repository, which `silica init --extension` turns into a new project
+#
+# <name> is [package].name in silica.bom. Asset names carry no version, so
+# releases/latest/download/<asset> always resolves; the CLI relies on that.
+#
+# Versions: a push to main releases the newest vX.Y.Z tag with its patch number bumped, or the
+# version in silica.bom when that is higher (v0.1.0 for the first release, with the template's
+# silica.bom). To move to a new minor or major version, raise [package].version in silica.bom.
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint
+    # A push to main is a merged pull request that this workflow already checked.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the scripts
+        # shellcheck is preinstalled on GitHub's Ubuntu runners.
+        run: |
+          bash -n tools/package.sh && bash -n tools/wrapper_test.sh
+          shellcheck --severity=warning tools/*.sh
+
+      - name: Check silica.bom and SPEC.md
+        # Packaging checks that every exported module exists and is described in the specification.
+        run: tools/package.sh --out "${RUNNER_TEMP}/dist"
+
+      - name: Check the CBOM
+        # The cryptography bill of materials is well formed and agrees with the source.
+        run: python3 -I tools/check_cbom.py
+
+  test:
+    name: Test (${{ matrix.platform }})
+    needs: lint
+    if: github.event_name != 'push'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-applesilicon
+            runner: macos-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}  # raises the GitHub API rate limit for the compiler lookup
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the Silica CLI and the latest compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SILICA_HOME="${RUNNER_TEMP}/silica-home"
+          curl -fsSL https://github.com/Silica-Language-and-Compiler/silica-cli/releases/latest/download/install.sh | bash
+          echo "SILICA_HOME=${SILICA_HOME}" >> "${GITHUB_ENV}"
+          echo "${SILICA_HOME}/bin" >> "${GITHUB_PATH}"
+
+      - name: Show versions
+        run: silica version
+
+      - name: Run the tests
+        # Every *_test.silica under the source folder; each passes when its main returns :ok.
+        shell: bash
+        run: silica test "$(tools/package.sh --query modules source)"
+
+      - name: Test the C wrapper on its own
+        shell: bash
+        run: tools/wrapper_test.sh
+
+      - name: Package
+        shell: bash
+        run: tools/package.sh --out "${RUNNER_TEMP}/dist"
+
+      - name: Run the examples against the zip
+        # Each examples/<name>/ is a program that uses the extension the way its users will:
+        # the zip is installed into its ext/ folder, then it is built and run. `silica run`
+        # exits with the program's status, and :ok is 2.
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="$(tools/package.sh --query package name)"
+          shopt -s nullglob
+          for example in examples/*/; do
+            work="${RUNNER_TEMP}/examples/$(basename "${example}")"
+            rm -rf "${work}"
+            mkdir -p "$(dirname "${work}")"
+            cp -R "${example}" "${work}"
+            (cd "${work}" && silica install "${RUNNER_TEMP}/dist/${name}.zip")
+            status=0
+            silica run "${work}" || status=$?
+            if [ "${status}" != 2 ]; then
+              echo "::error::${example} exited ${status}, wanted 2 (:ok)"
+              exit 1
+            fi
+          done
+
+  release:
+    name: Release
+    # No needs: lint and test ran on the pull request and are skipped on push.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # all tags, to find the latest version
+
+      - name: Choose the version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          floor="v$(tools/package.sh --query package version | sed 's/^v//')"
+          latest="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          if [ -z "${latest}" ]; then
+            tag="${floor}"
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            next="v${major}.${minor}.$((patch + 1))"
+            tag="$(printf '%s\n%s\n' "${next}" "${floor}" | sort -V | tail -n 1)"
+          fi
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "release ${tag} already exists" >&2
+            exit 1
+          fi
+          echo "Releasing ${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "name=$(tools/package.sh --query package name)" >> "${GITHUB_OUTPUT}"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/package.sh --version "${{ steps.version.outputs.tag }}" --out dist
+          cp SPEC.md dist/SPEC.md
+
+      - name: Package the template
+        # Only the template repository publishes itself for `silica init --extension`. A project
+        # made from the template skips this step, because its repository has another name.
+        if: github.repository == 'Silica-Language-and-Compiler/extension-example'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git archive --format=zip -o dist/extension-template.zip HEAD
+          (cd dist && sha256sum extension-template.zip > extension-template.zip.sha256)
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          name="${{ steps.version.outputs.name }}"
+          notes="$(mktemp)"
+          {
+            echo "## Install"
+            echo
+            echo '```bash'
+            echo "silica install ${name}            # the latest release, into ./ext/${name#extension-}/"
+            echo "silica install ${name} -v ${tag}"
+            echo '```'
+            echo
+            echo "The specification is SPEC.md, attached here and inside the zip."
+          } > "${notes}"
+          assets=(dist/"${name}".zip dist/"${name}".zip.sha256 dist/SPEC.md)
+          if [ -f dist/extension-template.zip ]; then
+            assets+=(dist/extension-template.zip dist/extension-template.zip.sha256)
+          fi
+          # Creates the tag at the merged commit. A tag made with GITHUB_TOKEN does not trigger
+          # another workflow run.
+          gh release create "${tag}" "${assets[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${name} ${tag}" \
+            --notes-file "${notes}" \
+            --generate-notes

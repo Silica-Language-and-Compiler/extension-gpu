@@ -1,0 +1,147 @@
+// mandelbrot: draws the Mandelbrot set with a kernel of its own, as text.
+//
+//   silica install gpu && silica run .
+//
+// It exits with status 2 (:ok) when the picture was drawn.
+module dangerous_mandelbrot;
+
+use gpu;
+use dangerous_gpu;
+
+// One thread for each character: how many steps (at most 1000) until the point escapes.
+fn source() -> string {
+    "kernel void mandelbrot(device int *steps [[buffer(0)]], constant int &width [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n  float2 c = float2(p.x * 0.04f - 2.2f, p.y * 0.09f - 1.17f), z = 0;\n  int n = 0;\n  while (n < 1000 && z.x * z.x + z.y * z.y < 4) { z = float2(z.x * z.x - z.y * z.y, 2 * z.x * z.y) + c; n++; }\n  steps[p.y * width + p.x] = n;\n}\n"
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn give_up(why: string) -> boolean {
+    _: atom <- say(why);
+    finish(1)
+}
+
+fn shade(steps: int64) -> string {
+    case steps >= 1000 of {
+        true -> "@";
+        false -> case steps > 20 of {
+            true -> "+";
+            false -> case steps > 6 of {
+                true -> ".";
+                false -> " "
+            }
+        }
+    }
+}
+
+fn line(data: string, i: int64, stop: int64, acc: string) -> string {
+    case i == stop of {
+        true -> acc;
+        false -> line(data, i + 1, stop, concat(acc, shade(gpu@i32_at(data, i))))
+    }
+}
+
+fn draw(data: string, y: int64) -> boolean {
+    case y == 27 of {
+        true -> true;
+        false -> {
+            _: atom <- say(line(data, y * 78, (y + 1) * 78, ""));
+            draw(data, y + 1)
+        }
+    }
+}
+
+fn drawn(data: string) -> boolean {
+    _: boolean <- draw(data, 0);
+    finish(2)
+}
+
+// The buffer and the library or kernel made last, from the replies that made them.
+fn kept(id: int64, v: int64, s: { picture: int64, made: int64 }) -> { picture: int64, made: int64 } {
+    case id of {
+        1 -> { picture: v, made: 0 };
+        2 -> { picture: s.picture, made: v };
+        3 -> { picture: s.picture, made: v };
+        _: int64 -> s
+    }
+}
+
+// Each step is asked for when the reply to the one before it has come.
+fn step(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { picture: int64, made: int64 }) -> boolean {
+    case r.id of {
+        1 -> gpu@compile(me, 2, source(), :fast);
+        2 -> gpu@kernel(me, 3, s.made, "mandelbrot");
+        3 -> gpu@run(me, 4, gpu@dispatch_2d(s.made, 78, 27, concat(gpu@bind_buffer(0, s.picture, 0), gpu@bind_i32(1, 78))));
+        4 -> gpu@read(me, 5, s.picture, 0, 78 * 27 * 4);
+        _: int64 -> drawn(r.data)
+    }
+}
+
+fn client(msg: (:gpu_reply, string), s: { picture: int64, made: int64 }) -> (:no_reply, { picture: int64, made: int64 }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                s2: { picture: int64, made: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gpu@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(1);
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { picture: int64, made: int64 }) -> { picture: int64, made: int64 } {
+    s2: { picture: int64, made: int64 } <- kept(r.id, r.value, s);
+    _: boolean <- case r.ok of {
+        true -> step(r, me, s2);
+        false -> give_up(r.error_text)
+    };
+    s2
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        s: { picture: int64, made: int64 } <- { picture: 0, made: 0 };
+        me: actor_ref <- spawn(s, client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gpu@new_buffer(me, 1, 78 * 27 * 4);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
