@@ -1,0 +1,281 @@
+// Tests for dangerous_gpu and gpu together: a real worker runs on the Mac's GPU. The client asks
+// for one step at a time, because most steps need a handle that an earlier reply gave.
+//
+// It writes one file, in /tmp, with the time in its name.
+module dangerous_gpu_test;
+
+use gpu;
+use dangerous_gpu;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn source() -> string {
+    "#include <metal_stdlib>\nusing namespace metal;\nconstant float K [[function_constant(0)]];\nconstant bool ADD [[function_constant(1)]];\nconstant int N [[function_constant(2)]];\nconstant uint U [[function_constant(3)]];\nkernel void affine(device const float *a [[buffer(0)]], device float *r [[buffer(1)]], constant float &c [[buffer(2)]], constant int &n [[buffer(3)]], threadgroup float *t [[threadgroup(0)]], uint i [[thread_position_in_grid]], uint l [[thread_position_in_threadgroup]]) { t[l] = a[i] * K; r[i] = (ADD ? t[l] + c : t[l]) + n + N + U; }\nkernel void paint(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(p.x * 10 + p.y), p); }\n"
+}
+
+fn floats(xs: List[float64, mem(normal)]) -> string {
+    gpu@f32_bytes(xs)
+}
+
+fn one_to_five() -> string {
+    sequence proc[mem(normal)]
+        xs: List[float64, mem(normal)] <- [1.0, 2.0, 3.0, 4.0, 5.0]
+    produces
+        pure floats(xs)
+    end
+}
+
+fn tens() -> string {
+    sequence proc[mem(normal)]
+        xs: List[float64, mem(normal)] <- [10.0, 20.0, 30.0, 40.0, 50.0]
+    produces
+        pure floats(xs)
+    end
+}
+
+fn both(a: string, b: string) -> string {
+    concat(a, b)
+}
+
+// ---- what is asked --------------------------------------------------------------------------
+
+fn bindings(s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }) -> string {
+    both(both(gpu@bind_buffer(0, s.a, 0), gpu@bind_buffer(1, s.c, 0)), both(both(gpu@bind_f32(2, 0.5), gpu@bind_i32(3, 0 - 7)), gpu@bind_memory(0, 256)))
+}
+
+fn constants() -> string {
+    both(both(gpu@constant_f32(0, 3.0), gpu@constant_boolean(1, true)), both(gpu@constant_i32(2, 0 - 1), gpu@constant_u32(3, 2)))
+}
+
+fn three(s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }) -> string {
+    both(both(gpu@zip(:add, 5, s.a, s.b, s.c), gpu@map_with(:mul, 5, s.c, 2.0, s.c)), gpu@map(:neg, 5, s.c, s.c))
+}
+
+fn small_results(s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }) -> string {
+    both(both(gpu@fill_f32(s.c, 0, 5, 9.0), gpu@fill_i32(s.c, 4, 1, 0 - 3)), both(gpu@reduce(:max, 5, s.b, s.c), gpu@copy(s.a, 4, s.c, 4, 4)))
+}
+
+fn ask_first(id: int64, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }) -> boolean {
+    case id of {
+        1 -> gpu@device_info(me, id);
+        2 -> gpu@buffer_of(me, id, one_to_five());
+        3 -> gpu@buffer_of(me, id, tens());
+        4 -> gpu@new_buffer(me, id, 20);
+        5 -> gpu@run(me, id, three(s));
+        6 -> gpu@read(me, id, s.c, 0, 20);
+        7 -> gpu@run(me, id, small_results(s));
+        8 -> gpu@read(me, id, s.c, 0, 20);
+        9 -> gpu@run(me, id, gpu@dot(5, s.a, s.b, s.c));
+        10 -> gpu@read(me, id, s.c, 0, 4);
+        11 -> gpu@run(me, id, gpu@axpy(5, 0.5, s.b, s.a, s.c));
+        12 -> gpu@read(me, id, s.c, 16, 4);
+        13 -> gpu@compile(me, id, "kernel void (", :safe);
+        14 -> gpu@compile(me, id, source(), :safe);
+        15 -> gpu@functions(me, id, s.lib);
+        16 -> gpu@kernel(me, id, s.lib, "affine");
+        17 -> gpu@kernel_with(me, id, s.lib, "affine", constants());
+        18 -> gpu@run(me, id, gpu@dispatch(s.k, 5, bindings(s)));
+        19 -> gpu@read(me, id, s.c, 0, 20);
+        _: int64 -> gpu@run(me, id, gpu@dispatch_3d(s.k, 5, 1, 1, 2, 1, 1, gpu@bind_buffer(0, s.a, 0)))
+    }
+}
+
+fn ask_second(id: int64, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, path: string) -> boolean {
+    case id of {
+        21 -> gpu@kernel(me, id, s.lib, "paint");
+        22 -> gpu@new_texture(me, id, :r32float, 3, 2, 1);
+        23 -> gpu@run(me, id, gpu@dispatch_2d(s.k, 3, 2, gpu@bind_texture(0, s.x)));
+        24 -> gpu@read_texture(me, id, s.x);
+        25 -> gpu@write_texture(me, id, s.x, one_to_five());
+        26 -> gpu@submit(me, id, gpu@map(:square, 5, s.a, s.c));
+        27 -> gpu@wait(me, id, s.x);
+        28 -> gpu@read(me, id, s.c, 0, 20);
+        29 -> gpu@run(me, id, gpu@matmul(1, 5, 1, s.a, s.b, s.c));
+        30 -> gpu@run(me, id, gpu@transpose(5, 1, s.a, s.b));
+        31 -> gpu@save_file(me, id, s.b, 4, 16, path);
+        32 -> gpu@load_file(me, id, path, 4, 0 - 1);
+        33 -> gpu@read(me, id, s.x, 0, 12);
+        34 -> gpu@run(me, id, both(gpu@map(:neg, 5, s.a, s.a), gpu@map(:frob, 5, s.a, s.a)));
+        35 -> gpu@read(me, id, s.a, 0, 4);
+        36 -> gpu@free(me, id, s.a);
+        37 -> gpu@read(me, id, s.a, 0, 4);
+        38 -> gpu@load_library(me, id, "/tmp/silica-gpu-no-such.metallib");
+        39 -> gpu@new_buffer(me, id, 4194304);
+        _: int64 -> gpu@run(me, id, gpu@fill_i32(s.x, 0, 1048576, 16909060))
+    }
+}
+
+// The last step reads 4 MB and the one after it, sent by the client, writes them back.
+fn ask(id: int64, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, path: string) -> boolean {
+    case id < 21 of {
+        true -> ask_first(id, me, s);
+        false -> case id < 41 of {
+            true -> ask_second(id, me, s, path);
+            false -> gpu@read(me, id, s.x, 0, 4194304)
+        }
+    }
+}
+
+// ---- what is answered -----------------------------------------------------------------------
+
+fn has(data: string, i: int64, x: float32) -> boolean {
+    gpu@f32_at(data, i) == x
+}
+
+fn failed_as(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, error: atom) -> boolean {
+    not r.ok and r.error == error and length_bytes(r.error_text) > 0 and r.value == 0
+}
+
+fn device_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    d: { name: string, apple_family: int64, max_buffer_bytes: int64, working_set_bytes: int64, allocated_bytes: int64, max_group_threads: int64, max_group_memory_bytes: int64, unified_memory: boolean, matmul: boolean } <- gpu@device_of(r.info);
+    r.ok and length_bytes(d.name) > 0 and d.max_buffer_bytes > 1000000 and d.max_group_threads > 0
+}
+
+fn verify_first(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id of {
+        1 -> check("device_info", device_ok(r));
+        6 -> check("three commands", has(r.data, 0, 0.0 - 22.0) and has(r.data, 4, 0.0 - 110.0) and length_bytes(r.data) == 20);
+        8 -> check("fill, reduce and copy", has(r.data, 0, 50.0) and has(r.data, 1, 2.0) and has(r.data, 2, 9.0) and gpu@i32_at(r.data, 4) == 0 - 3);
+        10 -> check("dot", has(r.data, 0, 550.0));
+        12 -> check("axpy", has(r.data, 0, 30.0));
+        13 -> check("compile error", failed_as(r, :compile_error) and contains(r.error_text, "error:"));
+        15 -> check("functions", r.value == 2 and contains(r.info, "paint") and contains(r.info, "affine"));
+        16 -> check("constants left out", failed_as(r, :bad_request));
+        17 -> check("kernel_with", r.ok and gpu@kernel_of(r.info).max_group_threads > 0);
+        19 -> check("dispatch", has(r.data, 0, 0.0 - 2.5) and has(r.data, 4, 9.5));
+        20 -> check("bindings left out", failed_as(r, :bad_request) and gpu@failed_command(r.info) == 1);
+        _: int64 -> check(concat("request ", gpu@decimal(r.id)), r.ok and r.error_text == "")
+    }
+}
+
+fn verify_second(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id of {
+        24 -> check("read_texture", length_bytes(r.data) == 24 and has(r.data, 2, 20.0) and has(r.data, 3, 1.0));
+        25 -> check("write_texture of another size", failed_as(r, :out_of_range));
+        28 -> check("submit", has(r.data, 4, 25.0));
+        29 -> check("matmul", r.ok or r.error == :unsupported);
+        31 -> check("save_file", r.ok and r.value == 16);
+        33 -> check("load_file", has(r.data, 0, 3.0) and has(r.data, 2, 5.0));
+        34 -> check("a wrong second command", failed_as(r, :not_found) and gpu@failed_command(r.info) == 2);
+        35 -> check("nothing was run", has(r.data, 0, 1.0));
+        36 -> check("free", r.ok and r.value == 1);
+        37 -> check("a freed handle", failed_as(r, :bad_handle));
+        38 -> check("load_library", failed_as(r, :io_error));
+        41 -> check("read 4 MB", length_bytes(r.data) == 4194304 and gpu@i32_at(r.data, 1048575) == 16909060);
+        42 -> check("write 4 MB", r.ok and r.value == 4194304);
+        _: int64 -> check(concat("request ", gpu@decimal(r.id)), r.ok and r.error_text == "")
+    }
+}
+
+fn verify(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id < 21 of {
+        true -> verify_first(r);
+        false -> verify_second(r)
+    }
+}
+
+// ---- the client -----------------------------------------------------------------------------
+
+// The state with what the reply made.
+fn kept(id: int64, v: int64, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, good: boolean) -> { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } {
+    case id of {
+        2 -> { a: v, b: s.b, c: s.c, lib: s.lib, k: s.k, x: s.x, good: good };
+        3 -> { a: s.a, b: v, c: s.c, lib: s.lib, k: s.k, x: s.x, good: good };
+        4 -> { a: s.a, b: s.b, c: v, lib: s.lib, k: s.k, x: s.x, good: good };
+        14 -> { a: s.a, b: s.b, c: s.c, lib: v, k: s.k, x: s.x, good: good };
+        17 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: v, x: s.x, good: good };
+        21 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: v, x: s.x, good: good };
+        22 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
+        26 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
+        32 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
+        39 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
+        _: int64 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: s.x, good: good }
+    }
+}
+
+fn finish(good: boolean) -> boolean {
+    sequence proc[concurrency]
+        code: int64 <- case good of { true -> 2; false -> 1 };
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, path: string) -> boolean {
+    case r.id of {
+        41 -> gpu@write(me, 42, s.x, 0, r.data);
+        42 -> finish(s.good);
+        _: int64 -> ask(r.id + 1, me, s, path)
+    }
+}
+
+fn next(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, path: string) -> { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } {
+    good: boolean <- verify(r);
+    s2: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } <- kept(r.id, r.value, s, good and s.good);
+    _: boolean <- go_on(r, me, s2, path);
+    s2
+}
+
+fn client(msg: (:gpu_reply, string), st: { path: string, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } }) -> (:no_reply, { path: string, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                path: string <- st.path;
+                old: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } <- st.s;
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 8388608 });
+                s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } <- case rc of {
+                    (:ok, text: string) -> next(gpu@decode(text), me, old, path);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(check("recreate", false));
+                        old
+                    }
+                }
+            produces
+                pure (:no_reply, { path: path, s: s })
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        now: int64 <- current_time();
+        path: string <- concat("/tmp/silica-gpu-test-", gpu@decimal(now));
+        s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } <- { a: 0, b: 0, c: 0, lib: 0, k: 0, x: 0, good: true };
+        me: actor_ref <- spawn({ path: path, s: s }, client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- ask(1, me, s, path);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

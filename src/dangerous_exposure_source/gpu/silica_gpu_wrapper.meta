@@ -1,0 +1,7 @@
+link_library: "silica_gpu"
+
+wrapper silica_gpu_op {
+    symbol: "silica_gpu_op"
+    result: "struct"
+    error_domain: "dangerous_gpu"
+}

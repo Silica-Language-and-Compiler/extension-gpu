@@ -1,0 +1,118 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:27816ce3-fc8f-4a6f-9bf0-9a4155bd2380",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-12T00:00:00Z",
+    "component": {
+      "type": "library",
+      "bom-ref": "gpu",
+      "name": "gpu",
+      "version": "unreleased",
+      "description": "Cryptographic bill of materials (CBOM) for the gpu extension. Facts only: what it uses, where, and with what parameters.",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "silica:readable-view",
+        "value": "contract/cryptography.md"
+      },
+      {
+        "name": "silica:rule",
+        "value": "Update this file in the same commit as any change to the cryptography it describes."
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "algo/sha-256",
+      "name": "SHA-256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "certificationLevel": [
+            "none"
+          ],
+          "cryptoFunctions": [
+            "digest"
+          ]
+        },
+        "oid": "2.16.840.1.101.3.4.2.1"
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "tools/package.sh",
+            "symbol": "sha256sum"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "silica:used-in",
+          "value": "Release checksum"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "material/release-checksum",
+      "name": "Release checksum",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "digest",
+          "algorithmRef": "algo/sha-256",
+          "size": 256
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "tools/package.sh",
+            "symbol": "zip.sha256"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "silica:used-in",
+          "value": "Integrity of gpu.zip on GitHub releases (no signature)"
+        },
+        {
+          "name": "silica:exposure",
+          "value": "public"
+        },
+        {
+          "name": "silica:data-lifetime",
+          "value": "each release, indefinitely"
+        },
+        {
+          "name": "silica:hndl",
+          "value": "not applicable"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "gpu",
+      "dependsOn": [
+        "algo/sha-256",
+        "material/release-checksum"
+      ]
+    }
+  ]
+}

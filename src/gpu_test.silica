@@ -1,0 +1,106 @@
+// Pure tests for gpu: requests' parts, replies built by hand, and numbers to bytes and back. The
+// worker itself is tested by dangerous_gpu_test.silica.
+module gpu_test;
+
+use gpu;
+
+fn check(name: string, ok: boolean) -> int64 {
+    case ok of {
+        true -> 0;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure 1
+            end
+        }
+    }
+}
+
+fn reply_tests() -> int64 {
+    good: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } <- gpu@decode("2:421:51:01:70:0:ab:c");
+    bad: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } <- gpu@decode("1:72:152:101:02:no3:1:2");
+    check("decode ok", good.ok and good.id == 42 and good.op == :read and good.value == 7 and good.error == :none and good.info == "" and good.data == "ab:c")
+        + check("decode error", not bad.ok and bad.op == :run and bad.error == :unsupported and bad.error_text == "no" and gpu@failed_command(bad.info) == 2 and bad.data == "")
+}
+
+fn is_bad(raw: string) -> boolean {
+    r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } <- gpu@decode(raw);
+    r.id == 0 - 1 and r.error == :bad_reply and not r.ok and r.op == :unknown
+}
+
+fn broken_tests() -> int64 {
+    check("decode nothing", is_bad(""))
+        + check("decode cut short", is_bad("1:72:15"))
+        + check("decode a false length", is_bad("1:71:51:01:70:99:x"))
+}
+
+fn info_tests() -> int64 {
+    k: { max_group_threads: int64, simd_width: int64, group_memory_bytes: int64 } <- gpu@kernel_of("4:10242:321:0");
+    d: { name: string, apple_family: int64, max_buffer_bytes: int64, working_set_bytes: int64, allocated_bytes: int64, max_group_threads: int64, max_group_memory_bytes: int64, unified_memory: boolean, matmul: boolean } <- gpu@device_of("2:M41:92:101:51:61:71:81:11:0");
+    check("kernel_of", k.max_group_threads == 1024 and k.simd_width == 32 and k.group_memory_bytes == 0)
+        + check("device_of", d.name == "M4" and d.apple_family == 9 and d.max_buffer_bytes == 10 and d.max_group_memory_bytes == 8 and d.unified_memory and not d.matmul)
+}
+
+fn joined(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(concat(h, "/"), joined(t))
+    }
+}
+
+fn text_tests() -> int64 {
+    check("names", joined(gpu@names("3:one3:two")) == "one/two/")
+        + check("no names", joined(gpu@names("")) == "")
+        + check("decimal", gpu@decimal(0 - 120) == "-120")
+        + check("copy", gpu@copy(1, 0, 2, 4, 8) == "18:1:c1:11:01:21:41:8")
+        + check("map", gpu@map(:exp, 5, 1, 2) == "17:1:u3:exp1:51:11:2")
+        + check("bind_texture", gpu@bind_texture(3, 9) == "1:t1:31:9")
+        + check("constant_f32", gpu@constant_f32(2, 1.0) == "1:f1:210:1065353216")
+        + check("constant_f32 below 0", gpu@constant_f32(2, 0.0 - 1.0) == "1:f1:210:3212836864")
+}
+
+fn same(a: List[float64, mem(normal)], b: List[float64, mem(normal)]) -> boolean {
+    case a of {
+        []: List[float64, mem(normal)] -> case b of {
+            []: List[float64, mem(normal)] -> true;
+            [_h: float64, _t: List[float64, mem(normal)]] -> false
+        };
+        [h: float64, t: List[float64, mem(normal)]] -> case b of {
+            []: List[float64, mem(normal)] -> false;
+            [h2: float64, t2: List[float64, mem(normal)]] -> h == h2 and same(t, t2)
+        }
+    }
+}
+
+fn total(xs: List[int64, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> h + total(t)
+    }
+}
+
+fn number_tests() -> int64 {
+    sequence proc[mem(normal)]
+        fs: List[float64, mem(normal)] <- [1.5, 0.0, 0.0 - 2.25, 1000000.0];
+        ns: List[int64, mem(normal)] <- [1, 0 - 2, 2147483647, 0 - 2147483648, 300];
+        fb: string <- gpu@f32_bytes(fs);
+        nb: string <- gpu@i32_bytes(ns);
+        n1: int64 <- check("f32_bytes", length_bytes(fb) == 16 and gpu@u32_at(fb, 0) == 1069547520);
+        n2: int64 <- check("f32_list", same(gpu@f32_list(fb), fs));
+        n3: int64 <- check("f32_at", gpu@f32_at(fb, 2) == 0.0 - 2.25 and gpu@f32_at(fb, 4) == 0.0 and gpu@f32_at(fb, 0 - 1) == 0.0);
+        n4: int64 <- check("i32_at", gpu@i32_at(nb, 1) == 0 - 2 and gpu@i32_at(nb, 2) == 2147483647 and gpu@i32_at(nb, 3) == 0 - 2147483648 and gpu@i32_at(nb, 4) == 300);
+        n5: int64 <- check("i32_list", total(gpu@i32_list(nb)) == 298);
+        n6: int64 <- check("u32_at", gpu@u32_at(nb, 1) == 4294967294)
+    produces
+        pure n1 + n2 + n3 + n4 + n5 + n6
+    end
+}
+
+fn main() -> atom {
+    case reply_tests() + broken_tests() + info_tests() + text_tests() + number_tests() of {
+        0 -> :ok;
+        _: int64 -> :error
+    }
+}

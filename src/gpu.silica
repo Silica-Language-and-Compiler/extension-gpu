@@ -1,0 +1,831 @@
+// gpu: the client side of extension-gpu, GPU compute on a Mac. It is pure Silica: it sends
+// requests to the FFI worker (dangerous_gpu@worker), and decodes the worker's reply once the
+// program has re-created it (SPEC.md §3).
+//
+// Buffers, textures, libraries, kernels and submitted runs stay with the worker, and a program
+// names them by handle, an int64 that the reply to the request that made one gives as value.
+//
+// A reply arrives as (:gpu_reply, raw) with raw external-danger-touched. The receiving handler
+// re-creates it, then decodes it here:
+//
+//     r: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+
+// requests
+export device_info/2;
+export new_buffer/3;
+export buffer_of/3;
+export write/5;
+export read/5;
+export load_file/5;
+export save_file/6;
+export compile/4;
+export load_library/3;
+export functions/3;
+export kernel/4;
+export kernel_with/5;
+export new_texture/6;
+export write_texture/4;
+export read_texture/3;
+export run/3;
+export submit/3;
+export wait/3;
+export free/3;
+// commands, for run and submit
+export dispatch/3;
+export dispatch_2d/4;
+export dispatch_3d/8;
+export copy/5;
+export fill_f32/4;
+export fill_i32/4;
+export map/4;
+export map_with/5;
+export zip/5;
+export axpy/5;
+export reduce/4;
+export dot/4;
+export transpose/4;
+export matmul/6;
+// bindings, for the dispatches
+export bind_buffer/3;
+export bind_bytes/2;
+export bind_f32/2;
+export bind_i32/2;
+export bind_texture/2;
+export bind_memory/2;
+// function constants, for kernel_with
+export constant_f32/2;
+export constant_i32/2;
+export constant_u32/2;
+export constant_boolean/2;
+// replies
+export decode/1;
+export device_of/1;
+export kernel_of/1;
+export names/1;
+export failed_command/1;
+// numbers to bytes and back
+export f32_bytes/1;
+export f32_list/1;
+export f32_at/2;
+export i32_bytes/1;
+export i32_list/1;
+export i32_at/2;
+export u32_at/2;
+export decimal/1;
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn digit_codes(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](48 + n % 10, acc)
+    produces
+        pure case n < 10 of {
+            true -> more;
+            false -> digit_codes(n / 10, more)
+        }
+    end
+}
+
+fn magnitude(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- digit_codes(n, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+// n in decimal, with a '-' when it is negative.
+fn decimal(n: int64) -> string {
+    case n < 0 of {
+        true -> concat("-", magnitude(0 - n));
+        false -> magnitude(n)
+    }
+}
+
+// ---- requests -------------------------------------------------------------------------------
+
+// One field: <decimal length>:<bytes>.
+fn framed(s: string) -> string {
+    concat(concat(decimal(length_bytes(s)), ":"), s)
+}
+
+fn framed_int(n: int64) -> string {
+    framed(decimal(n))
+}
+
+fn ints2(a: int64, b: int64) -> string {
+    concat(framed_int(a), framed_int(b))
+}
+
+fn ints3(a: int64, b: int64, c: int64) -> string {
+    concat(ints2(a, b), framed_int(c))
+}
+
+fn op_code(op: atom) -> int64 {
+    case op of {
+        :device_info -> 1;
+        :new_buffer -> 2;
+        :buffer_of -> 3;
+        :write -> 4;
+        :read -> 5;
+        :load_file -> 6;
+        :save_file -> 7;
+        :compile -> 8;
+        :load_library -> 9;
+        :functions -> 10;
+        :kernel -> 11;
+        :new_texture -> 12;
+        :write_texture -> 13;
+        :read_texture -> 14;
+        :run -> 15;
+        :submit -> 16;
+        :wait -> 17;
+        :free -> 18;
+        _: atom -> 0
+    }
+}
+
+// Sends to the worker registered as :dangerous_gpu_worker (SPEC.md §3.1). The reply goes to
+// reply_to as (:gpu_reply, raw) and carries id back. true when the request was queued.
+fn post(op: atom, reply_to: actor_ref, id: int64, args: string) -> boolean {
+    sequence proc[concurrency]
+        code: int64 <- op_code(op);
+        r: boolean <- cast_dangerous_registered(:dangerous_gpu_worker, (:gpu_request, reply_to, id, code, args) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// What the device is and how much it takes; read the reply's info with device_of.
+fn device_info(reply_to: actor_ref, id: int64) -> boolean {
+    post(:device_info, reply_to, id, "")
+}
+
+// A new buffer of zeros. value is its handle.
+fn new_buffer(reply_to: actor_ref, id: int64, byte_count: int64) -> boolean {
+    post(:new_buffer, reply_to, id, framed_int(byte_count))
+}
+
+// A new buffer that holds data. value is its handle.
+fn buffer_of(reply_to: actor_ref, id: int64, data: string) -> boolean {
+    post(:buffer_of, reply_to, id, framed(data))
+}
+
+// Writes data into a buffer, from byte offset on.
+fn write(reply_to: actor_ref, id: int64, buffer: int64, offset: int64, data: string) -> boolean {
+    post(:write, reply_to, id, concat(ints2(buffer, offset), framed(data)))
+}
+
+// Reads byte_count bytes of a buffer, from byte offset on, as the reply's data.
+fn read(reply_to: actor_ref, id: int64, buffer: int64, offset: int64, byte_count: int64) -> boolean {
+    post(:read, reply_to, id, ints3(buffer, offset, byte_count))
+}
+
+// A new buffer that holds byte_count bytes of a file, from byte offset on; -1 for all the rest.
+fn load_file(reply_to: actor_ref, id: int64, path: string, offset: int64, byte_count: int64) -> boolean {
+    post(:load_file, reply_to, id, concat(framed(path), ints2(offset, byte_count)))
+}
+
+// Writes bytes of a buffer to a file, which is made, or emptied first.
+fn save_file(reply_to: actor_ref, id: int64, buffer: int64, offset: int64, byte_count: int64, path: string) -> boolean {
+    post(:save_file, reply_to, id, concat(ints3(buffer, offset, byte_count), framed(path)))
+}
+
+// Compiles Metal Shading Language. math is :safe, or :fast to let the compiler suppose that no
+// number is NaN or infinite. value is the library's handle.
+fn compile(reply_to: actor_ref, id: int64, source: string, math: atom) -> boolean {
+    post(:compile, reply_to, id, concat(framed(source), framed_int(case math == :fast of { true -> 1; false -> 0 })))
+}
+
+// Loads a library compiled beforehand (a .metallib file).
+fn load_library(reply_to: actor_ref, id: int64, path: string) -> boolean {
+    post(:load_library, reply_to, id, framed(path))
+}
+
+// The names of a library's functions; read the reply's info with names.
+fn functions(reply_to: actor_ref, id: int64, library: int64) -> boolean {
+    post(:functions, reply_to, id, framed_int(library))
+}
+
+// Makes a library's kernel ready to run. value is its handle; info, with kernel_of, its limits.
+fn kernel(reply_to: actor_ref, id: int64, library: int64, name: string) -> boolean {
+    kernel_with(reply_to, id, library, name, "")
+}
+
+// The same, with function constants: one constant_..., or several joined with concat.
+fn kernel_with(reply_to: actor_ref, id: int64, library: int64, name: string, constants: string) -> boolean {
+    post(:kernel, reply_to, id, concat(concat(framed_int(library), framed(name)), constants))
+}
+
+// A new texture; depth is 1 for a 2D one. The formats are in SPEC.md §3.6.
+fn new_texture(reply_to: actor_ref, id: int64, format: atom, width: int64, height: int64, depth: int64) -> boolean {
+    post(:new_texture, reply_to, id, concat(framed(atom_name(format)), ints3(width, height, depth)))
+}
+
+// Writes all of a texture: its rows, one after the other, without gaps.
+fn write_texture(reply_to: actor_ref, id: int64, texture: int64, data: string) -> boolean {
+    post(:write_texture, reply_to, id, concat(framed_int(texture), framed(data)))
+}
+
+// Reads all of a texture, the same way, as the reply's data.
+fn read_texture(reply_to: actor_ref, id: int64, texture: int64) -> boolean {
+    post(:read_texture, reply_to, id, framed_int(texture))
+}
+
+// Runs commands in order, and replies when the last is done. value is the time the GPU took, in
+// nanoseconds. One command, or several joined with concat; when one is wrong none is run.
+fn run(reply_to: actor_ref, id: int64, commands: string) -> boolean {
+    post(:run, reply_to, id, commands)
+}
+
+// Starts commands and replies at once. value is the run's handle, for wait.
+fn submit(reply_to: actor_ref, id: int64, commands: string) -> boolean {
+    post(:submit, reply_to, id, commands)
+}
+
+// Replies when a submitted run is done, as run does, and frees its handle.
+fn wait(reply_to: actor_ref, id: int64, submitted: int64) -> boolean {
+    post(:wait, reply_to, id, framed_int(submitted))
+}
+
+// Frees whatever the handle names. A run that still uses it is not disturbed.
+fn free(reply_to: actor_ref, id: int64, handle: int64) -> boolean {
+    post(:free, reply_to, id, framed_int(handle))
+}
+
+// ---- bits -----------------------------------------------------------------------------------
+
+// The low 32 bits of n, as a number from 0 to 4294967295.
+fn word(n: int64) -> int64 {
+    m: int64 <- n % 4294967296;
+    case m < 0 of {
+        true -> m + 4294967296;
+        false -> m
+    }
+}
+
+// The same 32 bits read as a signed number.
+fn signed(w: int64) -> int64 {
+    case w >= 2147483648 of {
+        true -> w - 4294967296;
+        false -> w
+    }
+}
+
+fn f32_word(x: float32) -> int64 {
+    word(float32_bits(x))
+}
+
+// ---- commands -------------------------------------------------------------------------------
+
+// Runs a kernel once for each of count threads.
+fn dispatch(kernel_handle: int64, count: int64, bindings: string) -> string {
+    dispatch_3d(kernel_handle, count, 1, 1, 0, 0, 0, bindings)
+}
+
+// Runs a kernel once for each thread of a width x height grid.
+fn dispatch_2d(kernel_handle: int64, width: int64, height: int64, bindings: string) -> string {
+    dispatch_3d(kernel_handle, width, height, 1, 0, 0, 0, bindings)
+}
+
+// Runs a kernel over an x x y x z grid, in threadgroups of gx x gy x gz threads; 0, 0, 0 for a
+// size that suits the kernel.
+fn dispatch_3d(kernel_handle: int64, x: int64, y: int64, z: int64, gx: int64, gy: int64, gz: int64, bindings: string) -> string {
+    head: string <- concat(framed("d"), framed_int(kernel_handle));
+    sizes: string <- concat(ints3(x, y, z), ints3(gx, gy, gz));
+    framed(concat(concat(head, sizes), bindings))
+}
+
+// Copies bytes from one buffer to another. Offsets and byte_count are multiples of 4.
+fn copy(source: int64, source_offset: int64, target: int64, target_offset: int64, byte_count: int64) -> string {
+    framed(concat(concat(framed("c"), ints2(source, source_offset)), ints3(target, target_offset, byte_count)))
+}
+
+fn fill_word(buffer: int64, first: int64, count: int64, w: int64) -> string {
+    framed(concat(concat(framed("f"), ints3(buffer, first, count)), framed_int(w)))
+}
+
+// Sets count elements of a buffer of float32, from element first on, to x.
+fn fill_f32(buffer: int64, first: int64, count: int64, x: float32) -> string {
+    fill_word(buffer, first, count, f32_word(x))
+}
+
+// The same for a buffer of int32.
+fn fill_i32(buffer: int64, first: int64, count: int64, n: int64) -> string {
+    fill_word(buffer, first, count, word(n))
+}
+
+fn named(letter: string, op: atom, count: int64) -> string {
+    concat(concat(framed(letter), framed(atom_name(op))), framed_int(count))
+}
+
+// target[i] = op(source[i]) for count elements of float32. The ops are in SPEC.md §3.5.
+fn map(op: atom, count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("u", op, count), ints2(source, target)))
+}
+
+// target[i] = op(source[i], x)
+fn map_with(op: atom, count: int64, source: int64, x: float32, target: int64) -> string {
+    framed(concat(named("s", op, count), ints3(f32_word(x), source, target)))
+}
+
+// target[i] = op(a[i], b[i])
+fn zip(op: atom, count: int64, a: int64, b: int64, target: int64) -> string {
+    framed(concat(named("b", op, count), ints3(a, b, target)))
+}
+
+// target[i] = alpha * x[i] + y[i]
+fn axpy(count: int64, alpha: float32, x: int64, y: int64, target: int64) -> string {
+    framed(concat(concat(framed("a"), ints2(count, f32_word(alpha))), ints3(x, y, target)))
+}
+
+// target[0] = the :sum, :product, :min or :max of count elements
+fn reduce(op: atom, count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("r", op, count), ints2(source, target)))
+}
+
+// target[0] = the sum of a[i] * b[i]
+fn dot(count: int64, a: int64, b: int64, target: int64) -> string {
+    framed(concat(concat(framed("p"), framed_int(count)), ints3(a, b, target)))
+}
+
+// target (columns x rows) = source (rows x columns) with its sides swapped
+fn transpose(rows: int64, columns: int64, source: int64, target: int64) -> string {
+    framed(concat(concat(framed("t"), ints2(rows, columns)), ints2(source, target)))
+}
+
+// target (rows x columns) = a (rows x inner) times b (inner x columns). Matrices are float32, row
+// after row.
+fn matmul(rows: int64, inner: int64, columns: int64, a: int64, b: int64, target: int64) -> string {
+    framed(concat(concat(framed("m"), ints3(rows, inner, columns)), ints3(a, b, target)))
+}
+
+// ---- bindings -------------------------------------------------------------------------------
+
+// [[buffer(index)]] is a buffer, from byte offset on.
+fn bind_buffer(index: int64, buffer: int64, offset: int64) -> string {
+    concat(framed("b"), ints3(index, buffer, offset))
+}
+
+// [[buffer(index)]] is these bytes, at most 4096, which the kernel only reads.
+fn bind_bytes(index: int64, data: string) -> string {
+    concat(concat(framed("v"), framed_int(index)), framed(data))
+}
+
+// [[buffer(index)]] is one float (constant float &).
+fn bind_f32(index: int64, x: float32) -> string {
+    bind_bytes(index, word_bytes(f32_word(x)))
+}
+
+// [[buffer(index)]] is one int or uint.
+fn bind_i32(index: int64, n: int64) -> string {
+    bind_bytes(index, word_bytes(word(n)))
+}
+
+// [[texture(index)]] is a texture.
+fn bind_texture(index: int64, texture: int64) -> string {
+    concat(framed("t"), ints2(index, texture))
+}
+
+// [[threadgroup(index)]] is byte_count bytes for each threadgroup.
+fn bind_memory(index: int64, byte_count: int64) -> string {
+    concat(framed("m"), ints2(index, byte_count))
+}
+
+// ---- function constants ---------------------------------------------------------------------
+
+// [[function_constant(index)]] of type float
+fn constant_f32(index: int64, x: float32) -> string {
+    concat(framed("f"), ints2(index, f32_word(x)))
+}
+
+// ... of type int
+fn constant_i32(index: int64, n: int64) -> string {
+    concat(framed("i"), ints2(index, n))
+}
+
+// ... of type uint
+fn constant_u32(index: int64, n: int64) -> string {
+    concat(framed("u"), ints2(index, n))
+}
+
+// ... of type bool
+fn constant_boolean(index: int64, flag: boolean) -> string {
+    concat(framed("b"), ints2(index, case flag of { true -> 1; false -> 0 }))
+}
+
+// ---- fields ---------------------------------------------------------------------------------
+
+fn is_digit(b: int64) -> boolean {
+    b >= 48 and b <= 57
+}
+
+// The decimal length at s[pos..] up to its ':', and where the bytes start; (-1, -1) when malformed.
+fn length_at(s: string, pos: int64, n: int64, acc: int64, digits: int64) -> (int64, int64) {
+    case pos >= n of {
+        true -> (0 - 1, 0 - 1);
+        false -> {
+            b: int64 <- at(s, pos);
+            case b == 58 of {
+                true -> case digits == 0 of {
+                    true -> (0 - 1, 0 - 1);
+                    false -> (acc, pos + 1)
+                };
+                false -> case is_digit(b) and digits < 18 of {
+                    true -> length_at(s, pos + 1, n, acc * 10 + (b - 48), digits + 1);
+                    false -> (0 - 1, 0 - 1)
+                }
+            }
+        }
+    }
+}
+
+// The field at pos and the position after it; ("", -1) when the field is malformed or cut short.
+fn field(s: string, pos: int64) -> (string, int64) {
+    n: int64 <- length_bytes(s);
+    case pos < 0 of {
+        true -> ("", 0 - 1);
+        false -> {
+            lp: (int64, int64) <- length_at(s, pos, n, 0, 0);
+            (len: int64, start: int64) <- lp;
+            case len < 0 or start + len > n of {
+                true -> ("", 0 - 1);
+                false -> (slice(s, start, start + len), start + len)
+            }
+        }
+    }
+}
+
+fn digits_value(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- at(s, i);
+            case is_digit(b) of {
+                true -> digits_value(s, i + 1, n, acc * 10 + (b - 48));
+                false -> acc
+            }
+        }
+    }
+}
+
+// A decimal field as int64 (an optional leading '-'); 0 for an empty field.
+fn to_int(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> 0;
+        false -> case at(s, 0) == 45 of {
+            true -> 0 - digits_value(s, 1, n, 0);
+            false -> digits_value(s, 0, n, 0)
+        }
+    }
+}
+
+// The integer field at pos and the position after it.
+fn int_field(s: string, pos: int64) -> (int64, int64) {
+    f: (string, int64) <- field(s, pos);
+    (t: string, next: int64) <- f;
+    (to_int(t), next)
+}
+
+// ---- the reply ------------------------------------------------------------------------------
+
+fn op_name(code: int64) -> atom {
+    case code of {
+        1 -> :device_info;
+        2 -> :new_buffer;
+        3 -> :buffer_of;
+        4 -> :write;
+        5 -> :read;
+        6 -> :load_file;
+        7 -> :save_file;
+        8 -> :compile;
+        9 -> :load_library;
+        10 -> :functions;
+        11 -> :kernel;
+        12 -> :new_texture;
+        13 -> :write_texture;
+        14 -> :read_texture;
+        15 -> :run;
+        16 -> :submit;
+        17 -> :wait;
+        18 -> :free;
+        _: int64 -> :unknown
+    }
+}
+
+fn error_name(code: int64) -> atom {
+    case code of {
+        0 -> :none;
+        1 -> :no_device;
+        2 -> :bad_request;
+        3 -> :bad_handle;
+        4 -> :out_of_range;
+        5 -> :out_of_memory;
+        6 -> :compile_error;
+        7 -> :not_found;
+        8 -> :gpu_error;
+        9 -> :io_error;
+        10 -> :unsupported;
+        _: int64 -> :bad_reply
+    }
+}
+
+fn bad_reply() -> { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } {
+    { id: 0 - 1, op: :unknown, ok: false, error: :bad_reply, value: 0, error_text: "malformed reply", info: "", data: "" }
+}
+
+// The parts of a re-created reply (SPEC.md §3.3). One that does not decode gives id -1, ok false
+// and error :bad_reply.
+fn decode(raw: string) -> { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } {
+    f1: (int64, int64) <- int_field(raw, 0);
+    (id: int64, p1: int64) <- f1;
+    f2: (int64, int64) <- int_field(raw, p1);
+    (op: int64, p2: int64) <- f2;
+    f3: (int64, int64) <- int_field(raw, p2);
+    (err: int64, p3: int64) <- f3;
+    f4: (int64, int64) <- int_field(raw, p3);
+    (value: int64, p4: int64) <- f4;
+    f5: (string, int64) <- field(raw, p4);
+    (err_text: string, p5: int64) <- f5;
+    f6: (string, int64) <- field(raw, p5);
+    (info: string, p6: int64) <- f6;
+    case p6 < 0 of {
+        true -> bad_reply();
+        false -> {
+            id: id,
+            op: op_name(op),
+            ok: err == 0,
+            error: error_name(err),
+            value: value,
+            error_text: err_text,
+            info: info,
+            data: slice(raw, p6, length_bytes(raw))
+        }
+    }
+}
+
+// The n-th field of info as a number; 0 when there is none.
+fn info_int(info: string, n: int64) -> int64 {
+    to_int(info_text(info, 0, n))
+}
+
+fn info_text(info: string, pos: int64, n: int64) -> string {
+    f: (string, int64) <- field(info, pos);
+    (t: string, next: int64) <- f;
+    case n == 0 or next < 0 of {
+        true -> t;
+        false -> info_text(info, next, n - 1)
+    }
+}
+
+// The info of a :device_info reply.
+fn device_of(info: string) -> { name: string, apple_family: int64, max_buffer_bytes: int64, working_set_bytes: int64, allocated_bytes: int64, max_group_threads: int64, max_group_memory_bytes: int64, unified_memory: boolean, matmul: boolean } {
+    {
+        name: info_text(info, 0, 0),
+        apple_family: info_int(info, 1),
+        max_buffer_bytes: info_int(info, 2),
+        working_set_bytes: info_int(info, 3),
+        allocated_bytes: info_int(info, 4),
+        max_group_threads: info_int(info, 5),
+        max_group_memory_bytes: info_int(info, 6),
+        unified_memory: info_int(info, 7) == 1,
+        matmul: info_int(info, 8) == 1
+    }
+}
+
+// The info of a :kernel reply.
+fn kernel_of(info: string) -> { max_group_threads: int64, simd_width: int64, group_memory_bytes: int64 } {
+    { max_group_threads: info_int(info, 0), simd_width: info_int(info, 1), group_memory_bytes: info_int(info, 2) }
+}
+
+// Which command a failed :run or :submit stopped at, counting from 1; 0 when it was not one.
+fn failed_command(info: string) -> int64 {
+    info_int(info, 0)
+}
+
+fn reverse_names(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](h, acc)
+            produces
+                pure reverse_names(t, more)
+            end
+        }
+    }
+}
+
+fn names_from(info: string, pos: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    f: (string, int64) <- field(info, pos);
+    (t: string, next: int64) <- f;
+    case next < 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](t, acc)
+            produces
+                pure names_from(info, next, more)
+            end
+        }
+    }
+}
+
+// The info of a :functions reply.
+fn names(info: string) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]();
+        backwards: List[string, mem(normal)] <- names_from(info, 0, none);
+        out: List[string, mem(normal)] <- reverse_names(backwards, none)
+    produces
+        pure out
+    end
+}
+
+// ---- numbers to bytes and back --------------------------------------------------------------
+
+// The four bytes of w, the lowest first, in front of acc.
+fn push_word(w: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        a3: List[int64, mem(normal)] <- prepend[int64, mem(normal)](w / 16777216, acc);
+        a2: List[int64, mem(normal)] <- prepend[int64, mem(normal)]((w / 65536) % 256, a3);
+        a1: List[int64, mem(normal)] <- prepend[int64, mem(normal)]((w / 256) % 256, a2);
+        a0: List[int64, mem(normal)] <- prepend[int64, mem(normal)](w % 256, a1)
+    produces
+        pure a0
+    end
+}
+
+fn pack(codes: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+fn no_codes() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn word_bytes(w: int64) -> string {
+    pack(push_word(w, no_codes()))
+}
+
+// The 32 bits at element i of data; 0 past its end.
+fn u32_at(data: string, i: int64) -> int64 {
+    p: int64 <- i * 4;
+    case p < 0 or p + 4 > length_bytes(data) of {
+        true -> 0;
+        false -> at(data, p) + at(data, p + 1) * 256 + at(data, p + 2) * 65536 + at(data, p + 3) * 16777216
+    }
+}
+
+// Element i of data as int32; 0 past its end.
+fn i32_at(data: string, i: int64) -> int64 {
+    signed(u32_at(data, i))
+}
+
+// Element i of data as float32; 0 past its end.
+fn f32_at(data: string, i: int64) -> float32 {
+    float32_of_bits(u32_at(data, i))
+}
+
+fn push_i32(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    push_word(word(x), acc)
+}
+
+fn push_f64(x: float64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    push_word(f32_word(float64_to_float32(x)), acc)
+}
+
+// Element i of data, which is float32, as float64.
+fn f64_at(data: string, i: int64) -> float64 {
+    float32_to_float64(f32_at(data, i))
+}
+
+fn i32_reverse(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, acc)
+            produces
+                pure i32_reverse(t, more)
+            end
+        }
+    }
+}
+
+fn i32_codes(backwards: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case backwards of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> i32_codes(t, push_i32(h, acc))
+    }
+}
+
+fn i32_none() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// The numbers as a buffer of int32 (or uint32) holds them.
+fn i32_bytes(xs: List[int64, mem(normal)]) -> string {
+    pack(i32_codes(i32_reverse(xs, i32_none()), no_codes()))
+}
+
+fn i32_list_from(data: string, i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](i32_at(data, i), acc)
+            produces
+                pure i32_list_from(data, i - 1, more)
+            end
+        }
+    }
+}
+
+// The other way round. Bytes left over at the end are dropped.
+fn i32_list(data: string) -> List[int64, mem(normal)] {
+    i32_list_from(data, length_bytes(data) / 4 - 1, i32_none())
+}
+
+fn f32_reverse(xs: List[float64, mem(normal)], acc: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    case xs of {
+        []: List[float64, mem(normal)] -> acc;
+        [h: float64, t: List[float64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[float64, mem(normal)] <- prepend[float64, mem(normal)](h, acc)
+            produces
+                pure f32_reverse(t, more)
+            end
+        }
+    }
+}
+
+fn f32_codes(backwards: List[float64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case backwards of {
+        []: List[float64, mem(normal)] -> acc;
+        [h: float64, t: List[float64, mem(normal)]] -> f32_codes(t, push_f64(h, acc))
+    }
+}
+
+fn f32_none() -> List[float64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[float64, mem(normal)] <- empty[float64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// The numbers, rounded to float32, as a buffer of float32 holds them. The list is of float64
+// because the compiler cannot yet take a List[float32] apart (SPEC.md §7).
+fn f32_bytes(xs: List[float64, mem(normal)]) -> string {
+    pack(f32_codes(f32_reverse(xs, f32_none()), no_codes()))
+}
+
+fn f32_list_from(data: string, i: int64, acc: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                more: List[float64, mem(normal)] <- prepend[float64, mem(normal)](f64_at(data, i), acc)
+            produces
+                pure f32_list_from(data, i - 1, more)
+            end
+        }
+    }
+}
+
+// The other way round. Bytes left over at the end are dropped.
+fn f32_list(data: string) -> List[float64, mem(normal)] {
+    f32_list_from(data, length_bytes(data) / 4 - 1, f32_none())
+}

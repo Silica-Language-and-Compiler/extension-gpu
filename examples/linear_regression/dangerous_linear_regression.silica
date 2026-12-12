@@ -1,0 +1,182 @@
+// linear_regression: fits a line to a million points on the GPU, with the built-in operations.
+//
+//   silica install gpu && silica run .
+//
+// The points are made on the GPU as well, around y = 6 x + 45. It exits with status 2 (:ok) when
+// the line it finds is that one.
+module dangerous_linear_regression;
+
+use gpu;
+use dangerous_gpu;
+
+fn source() -> string {
+    "kernel void points(device float *x [[buffer(0)]], device float *y [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n  uint h = i * 2654435761u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  x[i] = i * 1e-5f;\n  y[i] = 6 * x[i] + 45 + ((h & 65535) / 32767.5f - 1);\n}\n"
+}
+
+fn count() -> int64 {
+    1000000
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn give_up(why: string) -> boolean {
+    _: atom <- say(why);
+    finish(1)
+}
+
+// Runs an operation that leaves one number in one, and keeps that number as element i of sums.
+fn keep(command: string, i: int64, s: { x: int64, y: int64, one: int64, sums: int64, made: int64 }) -> string {
+    concat(command, gpu@copy(s.one, 0, s.sums, i * 4, 4))
+}
+
+// Four sums over all points, in one run: x, y, x times y, x times x.
+fn all_sums(s: { x: int64, y: int64, one: int64, sums: int64, made: int64 }) -> string {
+    sx: string <- keep(gpu@reduce(:sum, count(), s.x, s.one), 0, s);
+    sy: string <- keep(gpu@reduce(:sum, count(), s.y, s.one), 1, s);
+    sxy: string <- keep(gpu@dot(count(), s.x, s.y, s.one), 2, s);
+    sxx: string <- keep(gpu@dot(count(), s.x, s.x, s.one), 3, s);
+    concat(concat(sx, sy), concat(sxy, sxx))
+}
+
+fn slope(mx: float32, my: float32, mxy: float32, mxx: float32) -> float32 {
+    (mxy - mx * my) / (mxx - mx * mx)
+}
+
+fn mean(data: string, i: int64) -> float32 {
+    gpu@f32_at(data, i) / 1000000.0
+}
+
+fn fit(data: string) -> float32 {
+    slope(mean(data, 0), mean(data, 1), mean(data, 2), mean(data, 3))
+}
+
+fn offset(data: string, a: float32) -> float32 {
+    mean(data, 1) - a * mean(data, 0)
+}
+
+fn near(x: float32, want: float32) -> boolean {
+    x > want - 0.05 and x < want + 0.05
+}
+
+fn tell(a: float32, b: float32) -> atom {
+    sequence proc[device_io]
+        _: atom <- print("y = ");
+        _: atom <- print_float32(a);
+        _: atom <- print(" x + ");
+        _: atom <- print_float32(b);
+        o: atom <- println("")
+    produces
+        pure o
+    end
+}
+
+fn report(data: string) -> boolean {
+    _: atom <- tell(fit(data), offset(data, fit(data)));
+    case near(fit(data), 6.0) and near(offset(data, fit(data)), 45.0) of {
+        true -> finish(2);
+        false -> give_up("that is not the line")
+    }
+}
+
+fn timed(ns: int64) -> atom {
+    say(concat(concat("the GPU took ", gpu@decimal(ns / 1000)), " microseconds"))
+}
+
+fn kept(id: int64, v: int64, s: { x: int64, y: int64, one: int64, sums: int64, made: int64 }) -> { x: int64, y: int64, one: int64, sums: int64, made: int64 } {
+    case id of {
+        1 -> { x: v, y: s.y, one: s.one, sums: s.sums, made: s.made };
+        2 -> { x: s.x, y: v, one: s.one, sums: s.sums, made: s.made };
+        3 -> { x: s.x, y: s.y, one: v, sums: s.sums, made: s.made };
+        4 -> { x: s.x, y: s.y, one: s.one, sums: v, made: s.made };
+        5 -> { x: s.x, y: s.y, one: s.one, sums: s.sums, made: v };
+        6 -> { x: s.x, y: s.y, one: s.one, sums: s.sums, made: v };
+        _: int64 -> s
+    }
+}
+
+// Each step is asked for when the reply to the one before it has come.
+fn step(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { x: int64, y: int64, one: int64, sums: int64, made: int64 }) -> boolean {
+    case r.id of {
+        1 -> gpu@new_buffer(me, 2, count() * 4);
+        2 -> gpu@new_buffer(me, 3, 4);
+        3 -> gpu@new_buffer(me, 4, 16);
+        4 -> gpu@compile(me, 5, source(), :safe);
+        5 -> gpu@kernel(me, 6, s.made, "points");
+        6 -> gpu@run(me, 7, concat(gpu@dispatch(s.made, count(), concat(gpu@bind_buffer(0, s.x, 0), gpu@bind_buffer(1, s.y, 0))), all_sums(s)));
+        7 -> {
+            _: atom <- timed(r.value);
+            gpu@read(me, 8, s.sums, 0, 16)
+        };
+        _: int64 -> report(r.data)
+    }
+}
+
+fn client(msg: (:gpu_reply, string), s: { x: int64, y: int64, one: int64, sums: int64, made: int64 }) -> (:no_reply, { x: int64, y: int64, one: int64, sums: int64, made: int64 }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                s2: { x: int64, y: int64, one: int64, sums: int64, made: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gpu@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(1);
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { x: int64, y: int64, one: int64, sums: int64, made: int64 }) -> { x: int64, y: int64, one: int64, sums: int64, made: int64 } {
+    s2: { x: int64, y: int64, one: int64, sums: int64, made: int64 } <- kept(r.id, r.value, s);
+    _: boolean <- case r.ok of {
+        true -> step(r, me, s2);
+        false -> give_up(r.error_text)
+    };
+    s2
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        s: { x: int64, y: int64, one: int64, sums: int64, made: int64 } <- { x: 0, y: 0, one: 0, sums: 0, made: 0 };
+        me: actor_ref <- spawn(s, client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gpu@new_buffer(me, 1, count() * 4);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,40 @@
+# silica.bom: the bill of materials of a Silica extension.
+#
+# One file says what the extension is, which compilers and targets it supports, which modules it
+# ships and what it depends on. tools/package.sh and the release workflow read it, and so does
+# `silica init --extension`, which renames [package].name for a new project.
+#
+# The format is a small subset of TOML, so that it can be read without a TOML library (the CLI
+# is bash):
+#   - [section] headers, then `key = value` lines, one per line
+#   - values are "strings", or ["arrays", "of", "strings"] written on one line
+#   - # starts a comment, on a line of its own or after a value
+#   - no nested tables, no multi-line values, no numbers or booleans (quote them)
+
+[package]
+name = "gpu"           # the repository and release zip name, less "extension-"
+version = "0.1.0"                  # the lowest version the next release may take (see README)
+description = "GPU compute from Silica on a Mac: buffers, textures, kernels in Metal Shading Language, and ready-made float32 and matrix operations, through a C wrapper."
+license = "Apache-2.0"
+repository = "Silica-Language-and-Compiler/extension-gpu"   # GitHub owner/name
+authors = ["gpu contributors"]
+spec = "SPEC.md"                   # the specification AI agents and people read first
+
+[silica]
+compiler = "999887"                # the oldest compiler release number this was tested with
+targets = ["macos-applesilicon"]
+effects = ["concurrency", "transport", "mem(normal)", "external_danger"]   # declared inside exported functions; external_danger only in dangerous_gpu@worker
+
+[modules]
+source = "src"                     # folder of .silica modules; *_test.silica files stay out of the zip
+exports = ["gpu", "dangerous_gpu"] # the modules users may `use`; all others are internal
+
+[dependencies]
+# Other extensions this one uses, one `name = "version"` line each. `silica install <name>` adds
+# a line, and building this extension, or a project that installs it, installs what is listed:
+# path = "v0.3.0"
+
+[release]
+# Files and folders copied into the release zip besides the modules. SPEC.md and silica.bom are
+# always included.
+include = ["README.md", "LICENSE", "NOTICE"]

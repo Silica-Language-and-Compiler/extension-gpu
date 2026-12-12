@@ -1,0 +1,53 @@
+// dangerous_gpu: the FFI worker of extension-gpu. It runs requests on the GPU through the C
+// wrapper dangerous_exposure_source/gpu/silica_gpu.c.
+//
+// A request is (:gpu_request, reply_to, id, op, args): op is the operation's number and args
+// holds its fields, each <decimal length>:<bytes>. The module gpu builds requests and reads
+// replies (SPEC.md §3).
+module dangerous_gpu;
+
+wrapper_meta "dangerous_exposure_source/gpu/silica_gpu_wrapper.meta";
+
+export worker/2;
+
+foreign c_wrapper "silica_gpu_op"
+fn op_raw(op: int64, id: int64, args_ptr: uint8, args_len: uint64) -> { tag: int64, text_ptr: uint8, text_len: uint64, error_code: int64 };
+
+// The fields of a request, read without the worker's effects: the guarded sequence must be the
+// whole body of the worker, so it binds them through these selectors.
+fn req_reply_to(msg: (:gpu_request, actor_ref, int64, int64, string)) -> actor_ref {
+    case msg of {
+        (:gpu_request, x: actor_ref, _1: int64, _2: int64, _3: string) -> x
+    }
+}
+
+fn req_id(msg: (:gpu_request, actor_ref, int64, int64, string)) -> int64 {
+    case msg of {
+        (:gpu_request, _0: actor_ref, x: int64, _2: int64, _3: string) -> x
+    }
+}
+
+fn req_op(msg: (:gpu_request, actor_ref, int64, int64, string)) -> int64 {
+    case msg of {
+        (:gpu_request, _0: actor_ref, _1: int64, x: int64, _3: string) -> x
+    }
+}
+
+fn req_args(msg: (:gpu_request, actor_ref, int64, int64, string)) -> string {
+    case msg of {
+        (:gpu_request, _0: actor_ref, _1: int64, _2: int64, x: string) -> x
+    }
+}
+
+fn worker(msg: (:gpu_request, actor_ref, int64, int64, string), state: int64) -> (:no_reply, int64) {
+    sequence proc[external_danger, concurrency]
+        reply_to: actor_ref <- req_reply_to(msg);
+        id: int64 <- req_id(msg);
+        op: int64 <- req_op(msg);
+        args: string <- req_args(msg);
+        reply: string <- op_raw(op, id, args);
+        _: boolean <- cast(reply_to, (:gpu_reply, reply) impl ActorMessage {})
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
