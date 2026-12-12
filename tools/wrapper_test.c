@@ -67,6 +67,8 @@ static const char SRC[] =
     "kernel void volume(texture3d<uint, access::read> t [[texture(0)]], device float *a [[buffer(0)]]) { a[0] = t.read(uint3(0)).x; }\n"
     "kernel void both(texture2d<float, access::read_write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(t.read(p) + 1, p); }\n"
     "kernel void many(array<texture2d<float>, 3> t [[texture(0)]], device float *a [[buffer(0)]]) { a[0] = t[1].read(uint2(0)).x; }\n"
+    "struct inner { device float *p; };\nstruct outer { int n; inner in; };\n"
+    "kernel void pointers(constant outer &o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o.in.p[i] = 1; }\n"
     "kernel void slow(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { float x = a[i]; for (int j = 0; j < 200000; j++) x = sin(x) + 1; a[i] = x; }\n"
     "kernel void sampled(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float *a [[buffer(0)]]) { a[0] = t.sample(s, float2(0)).x; }\n"
     "vertex float4 v() { return 0; }\n";
@@ -175,15 +177,41 @@ int main(int argc, char **argv) {
       s_("m"); n_(4294967295); n_(4294967295); n_(4294967295); n_(ma); n_(mb); n_(mc); end_command(); is(run(OP_RUN), E_OUT_OF_RANGE, "matmul of too much");
       s_("t"); n_(2); n_(3); n_(ma); n_(mb); end_command(); is(run(OP_RUN), 0, "transpose"); check(at(mb, 1) == 4 && at(mb, 2) == 2 && at(mb, 5) == 6, "transpose value"); }
 
+    /* Products and transposes of many shapes, against the CPU. */
+    for (i = 0; i < (mps ? 60 : 0); i++) {
+        int rows = 1 + (int)dice(i < 50 ? 40 : 400), in = 1 + (int)dice(i < 50 ? 40 : 400), columns = 1 + (int)dice(i < 50 ? 40 : 200), p, q, bad = 0;
+        float *l = (float *)malloc((size_t)(rows * in) * 4), *h = (float *)malloc((size_t)(in * columns) * 4), *got;
+        int64_t hl, hh, hp, ht;
+        for (j = 0; j < rows * in; j++) l[j] = (float)dice(2001) / 1000 - 1;
+        for (j = 0; j < in * columns; j++) h[j] = (float)dice(2001) / 1000 - 1;
+        hl = floats(l, (size_t)(rows * in)); hh = floats(h, (size_t)(in * columns));
+        n_(rows * columns * 4); hp = go(OP_NEW_BUFFER).value; n_(rows * in * 4); ht = go(OP_NEW_BUFFER).value;
+        s_("m"); n_(rows); n_(in); n_(columns); n_(hl); n_(hh); n_(hp); end_command();
+        s_("t"); n_(rows); n_(in); n_(hl); n_(ht); end_command(); is(run(OP_RUN), 0, "product and transpose");
+        got = (float *)malloc((size_t)(rows * (in > columns ? in : columns)) * 4);
+        n_(hp); n_(0); n_(rows * columns * 4); r = go(OP_READ); memcpy(got, r.data, r.len);
+        for (p = 0; p < rows; p++) for (q = 0; q < columns; q++) {
+            double sum = 0;
+            for (j = 0; j < in; j++) sum += (double)l[p * in + j] * h[j * columns + q];
+            bad += fabs(sum - got[p * columns + q]) > 1e-3;
+        }
+        n_(ht); n_(0); n_(rows * in * 4); r = go(OP_READ); memcpy(got, r.data, r.len);
+        for (p = 0; p < rows; p++) for (q = 0; q < in; q++) bad += got[q * rows + p] != l[p * in + q];
+        check(bad == 0, "a product or transpose is not the CPU's");
+        n_(hl); n_(hh); n_(hp); n_(ht); go(OP_FREE);
+        free(l); free(h); free(got);
+    }
+
     /* libraries and kernels */
     s_("kernel void ("); n_(0); r = go(OP_COMPILE); is(r, E_COMPILE, "bad source"); check(strstr(r.text, "error:") != 0, "the compiler's words");
     y_("\xff\xfe", 2); n_(0); is(go(OP_COMPILE), E_BAD_REQUEST, "source that is not text");
     s_(SRC); n_(1); r = go(OP_COMPILE); is(r, 0, "compile"); lib = r.value;
-    n_(lib); r = go(OP_FUNCTIONS); check(r.value == 11, "functions");
+    n_(lib); r = go(OP_FUNCTIONS); check(r.value == 12, "functions");
     n_(lib); s_("nope"); is(go(OP_KERNEL), E_NOT_FOUND, "no such kernel");
     n_(lib); s_("v"); is(go(OP_KERNEL), E_BAD_REQUEST, "a vertex function");
     n_(lib); s_("special"); is(go(OP_KERNEL), E_BAD_REQUEST, "a constant left out");
     n_(lib); s_("sampled"); is(go(OP_KERNEL), E_UNSUPPORTED, "a kernel with a sampler");
+    n_(lib); s_("pointers"); is(go(OP_KERNEL), E_UNSUPPORTED, "a buffer of pointers");
     n_(lib); s_("special"); s_("f"); n_(3); n_(0x40e00000); r = go(OP_KERNEL); is(r, 0, "a constant");
     s_("d"); n_(r.value); n_(5); n_(1); n_(1); n_(0); n_(0); n_(0); s_("b"); n_(0); n_(c); n_(0); end_command(); is(run(OP_RUN), 0, "special"); check(at(c, 4) == 7, "special value");
     n_(lib); s_("special"); s_("b"); n_(3); n_(1); r = go(OP_KERNEL); check(r.error == E_COMPILE, "a constant of the wrong type");
@@ -240,6 +268,11 @@ int main(int argc, char **argv) {
       D(k, 5, 1, 1, 0); s_("b"); n_(0); n_(s1); n_(0); end_command(); r1 = run(OP_SUBMIT).value;
       n_(s1); n_(r1); r = go(OP_FREE); check(r.error == 0 && r.value == 2, "free what is in use");
       n_(s1); n_(0); n_(4); is(go(OP_READ), E_BAD_HANDLE, "read what is freed"); }
+
+    { int64_t s1 = floats(x, 5), runs[20]; float want = x[4];  /* each needs what the one before wrote */
+      for (i = 0; i < 20; i++) { s_("s"); s_(i % 2 ? "add" : "mul"); n_(5); n_(i % 2 ? 0x3f800000 : 0x40000000); n_(s1); n_(s1); end_command(); runs[i] = run(OP_SUBMIT).value; want = i % 2 ? want + 1 : want * 2; }
+      check(at(s1, 4) == want, "submissions in order");
+      for (i = 0; i < 20; i++) { n_(runs[i]); is(go(OP_WAIT), 0, "wait for each"); } }
 
     /* files */
     n_(b); n_(4); n_(12); s_("out.bin"); is(go(OP_SAVE_FILE), 0, "save");

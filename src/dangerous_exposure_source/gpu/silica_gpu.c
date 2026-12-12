@@ -735,6 +735,12 @@ static int read_needs(slot *s, id reflection) {
         if (type < 0 || type > 2) return fail(E_UNSUPPORTED, "the kernel takes \"%s\", which is not a buffer, a texture or threadgroup memory", name ? name : "?");
         to->type = (int)type;
         to->index = SEND(uint64_t)(one, SEL_("index"));
+        if (type == 0) {
+            /* Its bytes would be addresses, which a program has no way to give. */
+            id pointer = SEND(id)(one, SEL_("bufferPointerType"));
+            if (pointer && SEND(_Bool)(pointer, SEL_("elementIsArgumentBuffer")))
+                return fail(E_UNSUPPORTED, "the kernel's buffer \"%s\" holds pointers or textures, not numbers", name ? name : "?");
+        }
         to->access = (int)SEND(uint64_t)(one, SEL_("access"));
         to->size = type == 0 ? SEND(uint64_t)(one, SEL_("bufferDataSize")) : 0;
         to->align = type == 0 ? SEND(uint64_t)(one, SEL_("bufferAlignment")) : 0;

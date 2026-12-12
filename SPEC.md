@@ -97,7 +97,7 @@ Each takes `reply_to: actor_ref` and `id: int64` first (left out below), sends t
 | `kernel(library, name: string)` | Makes a kernel ready to run. `gpu@kernel_of(info)`: its limits (§4) | The kernel's handle |
 | `kernel_with(library, name: string, constants: string)` | The same, with function constants (§3.5) | The kernel's handle |
 
-A kernel may use buffers, threadgroup memory, and `texture2d` or `texture3d` textures. One that uses anything else (a sampler argument, an array of textures) is `:unsupported`; a `constexpr sampler` inside the kernel is fine. The library may be freed once its kernels are made.
+A kernel may use buffers, threadgroup memory, and `texture2d` or `texture3d` textures. One that uses anything else (a sampler argument, an array of textures, a buffer whose struct holds pointers or textures) is `:unsupported`; a `constexpr sampler` inside the kernel is fine. The library may be freed once its kernels are made.
 
 **Textures**
 
@@ -257,3 +257,4 @@ A reply that could not be made for want of memory is an empty `raw`, which decod
 | Version | Change |
 |---------|--------|
 | 0.1.0 | First release |
+| 0.1.1 | A kernel whose buffer holds pointers is refused, as §3.4 said. 0.1.0 made it, and it then ran with addresses that mean nothing |
