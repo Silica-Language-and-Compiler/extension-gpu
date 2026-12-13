@@ -10,26 +10,58 @@
 //
 //     r: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
 
-// requests
+// requests, and the same with _on, to a worker of another name
 export device_info/2;
+export device_info_on/3;
 export new_buffer/3;
+export new_buffer_on/4;
 export buffer_of/3;
+export buffer_of_on/4;
 export write/5;
+export write_on/6;
 export read/5;
+export read_on/6;
 export load_file/5;
+export load_file_on/6;
 export save_file/6;
+export save_file_on/7;
 export compile/4;
+export compile_on/5;
 export load_library/3;
+export load_library_on/4;
 export functions/3;
+export functions_on/4;
 export kernel/4;
+export kernel_on/5;
 export kernel_with/5;
+export kernel_with_on/6;
 export new_texture/6;
+export new_texture_on/7;
+export new_texture_of/3;
+export new_texture_of_on/4;
 export write_texture/4;
+export write_texture_on/5;
 export read_texture/3;
+export read_texture_on/4;
+export write_texture_level/6;
+export write_texture_level_on/7;
+export read_texture_level/5;
+export read_texture_level_on/6;
+export new_sampler/5;
+export new_sampler_on/6;
 export run/3;
+export run_on/4;
+export run_for/4;
+export run_for_on/5;
 export submit/3;
+export submit_on/4;
 export wait/3;
+export wait_on/4;
+export wait_for/4;
+export wait_for_on/5;
 export free/3;
+export free_on/4;
+export texture_shape/6;
 // commands, for run and submit
 export dispatch/3;
 export dispatch_2d/4;
@@ -45,6 +77,21 @@ export reduce/4;
 export dot/4;
 export transpose/4;
 export matmul/6;
+export matmul_batch/7;
+export matvec/5;
+export softmax/4;
+export argmin/3;
+export argmax/3;
+export scan/6;
+export sort/4;
+export sort_by_key/5;
+export indexes/2;
+export map_i32/4;
+export map_with_i32/5;
+export zip_i32/5;
+export reduce_i32/4;
+export convert/4;
+export generate_mipmaps/1;
 // bindings, for the dispatches
 export bind_buffer/3;
 export bind_bytes/2;
@@ -52,6 +99,8 @@ export bind_f32/2;
 export bind_i32/2;
 export bind_texture/2;
 export bind_memory/2;
+export bind_texture_level/3;
+export bind_sampler/2;
 // function constants, for kernel_with
 export constant_f32/2;
 export constant_i32/2;
@@ -63,6 +112,7 @@ export device_of/1;
 export kernel_of/1;
 export names/1;
 export failed_command/1;
+export length_of/1;
 // numbers to bytes and back
 export f32_bytes/1;
 export f32_list/1;
@@ -159,70 +209,140 @@ fn op_code(op: atom) -> int64 {
         :submit -> 16;
         :wait -> 17;
         :free -> 18;
+        :wait_for -> 19;
+        :run_for -> 20;
+        :new_sampler -> 21;
+        :new_texture_of -> 22;
+        :write_texture_level -> 23;
+        :read_texture_level -> 24;
         _: atom -> 0
     }
 }
 
-// Sends to the worker registered as :dangerous_gpu_worker (SPEC.md §3.1). The reply goes to
-// reply_to as (:gpu_reply, raw) and carries id back. true when the request was queued.
-fn post(op: atom, reply_to: actor_ref, id: int64, args: string) -> boolean {
+// Sends to the worker registered under the name worker; the functions without _on send to
+// :dangerous_gpu_worker (SPEC.md §3.1). The compiler takes only a name it can see, so worker is one
+// of :dangerous_gpu_worker and :dangerous_gpu_worker_2 to :dangerous_gpu_worker_8; for any other
+// nothing is sent and the answer is false. The reply goes to reply_to as (:gpu_reply, raw) and
+// carries id back. true when the request was queued.
+fn post(worker: atom, op: atom, reply_to: actor_ref, id: int64, args: string) -> boolean {
+    send_to(worker, (:gpu_request, reply_to, id, op_code(op), args))
+}
+
+fn send_to(worker: atom, msg: (:gpu_request, actor_ref, int64, int64, string)) -> boolean {
     sequence proc[concurrency]
-        code: int64 <- op_code(op);
-        r: boolean <- cast_dangerous_registered(:dangerous_gpu_worker, (:gpu_request, reply_to, id, code, args) impl ActorMessage {})
+        r: boolean <- case worker of {
+                :dangerous_gpu_worker -> cast_dangerous_registered(:dangerous_gpu_worker, msg impl ActorMessage {});
+                :dangerous_gpu_worker_2 -> cast_dangerous_registered(:dangerous_gpu_worker_2, msg impl ActorMessage {});
+                :dangerous_gpu_worker_3 -> cast_dangerous_registered(:dangerous_gpu_worker_3, msg impl ActorMessage {});
+                :dangerous_gpu_worker_4 -> cast_dangerous_registered(:dangerous_gpu_worker_4, msg impl ActorMessage {});
+                :dangerous_gpu_worker_5 -> cast_dangerous_registered(:dangerous_gpu_worker_5, msg impl ActorMessage {});
+                :dangerous_gpu_worker_6 -> cast_dangerous_registered(:dangerous_gpu_worker_6, msg impl ActorMessage {});
+                :dangerous_gpu_worker_7 -> cast_dangerous_registered(:dangerous_gpu_worker_7, msg impl ActorMessage {});
+                :dangerous_gpu_worker_8 -> cast_dangerous_registered(:dangerous_gpu_worker_8, msg impl ActorMessage {});
+                _: atom -> false
+            }
     produces
         pure r
     end
 }
 
+// The shape of a texture, for new_texture_of. kind is :texture2d, :texture2d_array or :texture3d;
+// depth is the depth of a 3D one and the layers of an array, else 1; levels is how many mip levels,
+// 0 for all.
+fn texture_shape(format: atom, kind: atom, width: int64, height: int64, depth: int64, levels: int64) -> string {
+    concat(concat(framed(atom_name(format)), framed(atom_name(kind))), concat(ints3(width, height, depth), framed_int(levels)))
+}
+
 // What the device is and how much it takes; read the reply's info with device_of.
 fn device_info(reply_to: actor_ref, id: int64) -> boolean {
-    post(:device_info, reply_to, id, "")
+    device_info_on(:dangerous_gpu_worker, reply_to, id)
+}
+
+fn device_info_on(worker: atom, reply_to: actor_ref, id: int64) -> boolean {
+    post(worker, :device_info, reply_to, id, "")
 }
 
 // A new buffer of zeros. value is its handle.
 fn new_buffer(reply_to: actor_ref, id: int64, byte_count: int64) -> boolean {
-    post(:new_buffer, reply_to, id, framed_int(byte_count))
+    new_buffer_on(:dangerous_gpu_worker, reply_to, id, byte_count)
+}
+
+fn new_buffer_on(worker: atom, reply_to: actor_ref, id: int64, byte_count: int64) -> boolean {
+    post(worker, :new_buffer, reply_to, id, framed_int(byte_count))
 }
 
 // A new buffer that holds data. value is its handle.
 fn buffer_of(reply_to: actor_ref, id: int64, data: string) -> boolean {
-    post(:buffer_of, reply_to, id, framed(data))
+    buffer_of_on(:dangerous_gpu_worker, reply_to, id, data)
+}
+
+fn buffer_of_on(worker: atom, reply_to: actor_ref, id: int64, data: string) -> boolean {
+    post(worker, :buffer_of, reply_to, id, framed(data))
 }
 
 // Writes data into a buffer, from byte offset on.
 fn write(reply_to: actor_ref, id: int64, buffer: int64, offset: int64, data: string) -> boolean {
-    post(:write, reply_to, id, concat(ints2(buffer, offset), framed(data)))
+    write_on(:dangerous_gpu_worker, reply_to, id, buffer, offset, data)
+}
+
+fn write_on(worker: atom, reply_to: actor_ref, id: int64, buffer: int64, offset: int64, data: string) -> boolean {
+    post(worker, :write, reply_to, id, concat(ints2(buffer, offset), framed(data)))
 }
 
 // Reads byte_count bytes of a buffer, from byte offset on, as the reply's data.
 fn read(reply_to: actor_ref, id: int64, buffer: int64, offset: int64, byte_count: int64) -> boolean {
-    post(:read, reply_to, id, ints3(buffer, offset, byte_count))
+    read_on(:dangerous_gpu_worker, reply_to, id, buffer, offset, byte_count)
+}
+
+fn read_on(worker: atom, reply_to: actor_ref, id: int64, buffer: int64, offset: int64, byte_count: int64) -> boolean {
+    post(worker, :read, reply_to, id, ints3(buffer, offset, byte_count))
 }
 
 // A new buffer that holds byte_count bytes of a file, from byte offset on; -1 for all the rest.
+// info, with length_of, is how many bytes it holds.
 fn load_file(reply_to: actor_ref, id: int64, path: string, offset: int64, byte_count: int64) -> boolean {
-    post(:load_file, reply_to, id, concat(framed(path), ints2(offset, byte_count)))
+    load_file_on(:dangerous_gpu_worker, reply_to, id, path, offset, byte_count)
+}
+
+fn load_file_on(worker: atom, reply_to: actor_ref, id: int64, path: string, offset: int64, byte_count: int64) -> boolean {
+    post(worker, :load_file, reply_to, id, concat(framed(path), ints2(offset, byte_count)))
 }
 
 // Writes bytes of a buffer to a file, which is made, or emptied first.
 fn save_file(reply_to: actor_ref, id: int64, buffer: int64, offset: int64, byte_count: int64, path: string) -> boolean {
-    post(:save_file, reply_to, id, concat(ints3(buffer, offset, byte_count), framed(path)))
+    save_file_on(:dangerous_gpu_worker, reply_to, id, buffer, offset, byte_count, path)
+}
+
+fn save_file_on(worker: atom, reply_to: actor_ref, id: int64, buffer: int64, offset: int64, byte_count: int64, path: string) -> boolean {
+    post(worker, :save_file, reply_to, id, concat(ints3(buffer, offset, byte_count), framed(path)))
 }
 
 // Compiles Metal Shading Language. math is :safe, or :fast to let the compiler suppose that no
 // number is NaN or infinite. value is the library's handle.
 fn compile(reply_to: actor_ref, id: int64, source: string, math: atom) -> boolean {
-    post(:compile, reply_to, id, concat(framed(source), framed_int(case math == :fast of { true -> 1; false -> 0 })))
+    compile_on(:dangerous_gpu_worker, reply_to, id, source, math)
+}
+
+fn compile_on(worker: atom, reply_to: actor_ref, id: int64, source: string, math: atom) -> boolean {
+    post(worker, :compile, reply_to, id, concat(framed(source), framed_int(case math == :fast of { true -> 1; false -> 0 })))
 }
 
 // Loads a library compiled beforehand (a .metallib file).
 fn load_library(reply_to: actor_ref, id: int64, path: string) -> boolean {
-    post(:load_library, reply_to, id, framed(path))
+    load_library_on(:dangerous_gpu_worker, reply_to, id, path)
+}
+
+fn load_library_on(worker: atom, reply_to: actor_ref, id: int64, path: string) -> boolean {
+    post(worker, :load_library, reply_to, id, framed(path))
 }
 
 // The names of a library's functions; read the reply's info with names.
 fn functions(reply_to: actor_ref, id: int64, library: int64) -> boolean {
-    post(:functions, reply_to, id, framed_int(library))
+    functions_on(:dangerous_gpu_worker, reply_to, id, library)
+}
+
+fn functions_on(worker: atom, reply_to: actor_ref, id: int64, library: int64) -> boolean {
+    post(worker, :functions, reply_to, id, framed_int(library))
 }
 
 // Makes a library's kernel ready to run. value is its handle; info, with kernel_of, its limits.
@@ -230,45 +350,139 @@ fn kernel(reply_to: actor_ref, id: int64, library: int64, name: string) -> boole
     kernel_with(reply_to, id, library, name, "")
 }
 
-// The same, with function constants: one constant_..., or several joined with concat.
+fn kernel_on(worker: atom, reply_to: actor_ref, id: int64, library: int64, name: string) -> boolean {
+    kernel_with_on(worker, reply_to, id, library, name, "")
+}
+
+// The same as kernel, with function constants: one constant_..., or several joined with concat.
 fn kernel_with(reply_to: actor_ref, id: int64, library: int64, name: string, constants: string) -> boolean {
-    post(:kernel, reply_to, id, concat(concat(framed_int(library), framed(name)), constants))
+    kernel_with_on(:dangerous_gpu_worker, reply_to, id, library, name, constants)
 }
 
-// A new texture; depth is 1 for a 2D one. The formats are in SPEC.md §3.6.
+fn kernel_with_on(worker: atom, reply_to: actor_ref, id: int64, library: int64, name: string, constants: string) -> boolean {
+    post(worker, :kernel, reply_to, id, concat(concat(framed_int(library), framed(name)), constants))
+}
+
+// A new texture of one mip level; depth is 1 for a 2D one. The formats are in SPEC.md §3.4.
 fn new_texture(reply_to: actor_ref, id: int64, format: atom, width: int64, height: int64, depth: int64) -> boolean {
-    post(:new_texture, reply_to, id, concat(framed(atom_name(format)), ints3(width, height, depth)))
+    new_texture_on(:dangerous_gpu_worker, reply_to, id, format, width, height, depth)
 }
 
-// Writes all of a texture: its rows, one after the other, without gaps.
+fn new_texture_on(worker: atom, reply_to: actor_ref, id: int64, format: atom, width: int64, height: int64, depth: int64) -> boolean {
+    post(worker, :new_texture, reply_to, id, concat(framed(atom_name(format)), ints3(width, height, depth)))
+}
+
+// A new texture of the shape that texture_shape gives: with mip levels, or an array.
+fn new_texture_of(reply_to: actor_ref, id: int64, shape: string) -> boolean {
+    new_texture_of_on(:dangerous_gpu_worker, reply_to, id, shape)
+}
+
+fn new_texture_of_on(worker: atom, reply_to: actor_ref, id: int64, shape: string) -> boolean {
+    post(worker, :new_texture_of, reply_to, id, shape)
+}
+
+// Writes all of level 0 of a texture: its rows, one after the other, without gaps, and then
+// the next layer.
 fn write_texture(reply_to: actor_ref, id: int64, texture: int64, data: string) -> boolean {
-    post(:write_texture, reply_to, id, concat(framed_int(texture), framed(data)))
+    write_texture_on(:dangerous_gpu_worker, reply_to, id, texture, data)
 }
 
-// Reads all of a texture, the same way, as the reply's data.
+fn write_texture_on(worker: atom, reply_to: actor_ref, id: int64, texture: int64, data: string) -> boolean {
+    post(worker, :write_texture, reply_to, id, concat(framed_int(texture), framed(data)))
+}
+
+// Reads all of level 0 of a texture, the same way, as the reply's data.
 fn read_texture(reply_to: actor_ref, id: int64, texture: int64) -> boolean {
-    post(:read_texture, reply_to, id, framed_int(texture))
+    read_texture_on(:dangerous_gpu_worker, reply_to, id, texture)
+}
+
+fn read_texture_on(worker: atom, reply_to: actor_ref, id: int64, texture: int64) -> boolean {
+    post(worker, :read_texture, reply_to, id, framed_int(texture))
+}
+
+// Writes one mip level of one layer of a texture (layer 0 unless it is an array).
+fn write_texture_level(reply_to: actor_ref, id: int64, texture: int64, level: int64, layer: int64, data: string) -> boolean {
+    write_texture_level_on(:dangerous_gpu_worker, reply_to, id, texture, level, layer, data)
+}
+
+fn write_texture_level_on(worker: atom, reply_to: actor_ref, id: int64, texture: int64, level: int64, layer: int64, data: string) -> boolean {
+    post(worker, :write_texture_level, reply_to, id, concat(ints3(texture, level, layer), framed(data)))
+}
+
+// Reads one mip level of one layer of a texture, as the reply's data.
+fn read_texture_level(reply_to: actor_ref, id: int64, texture: int64, level: int64, layer: int64) -> boolean {
+    read_texture_level_on(:dangerous_gpu_worker, reply_to, id, texture, level, layer)
+}
+
+fn read_texture_level_on(worker: atom, reply_to: actor_ref, id: int64, texture: int64, level: int64, layer: int64) -> boolean {
+    post(worker, :read_texture_level, reply_to, id, ints3(texture, level, layer))
+}
+
+// A new sampler, for bind_sampler. filter is :nearest or :linear; mip_filter :none, :nearest or
+// :linear; address :clamp_to_edge, :mirror_clamp_to_edge, :repeat, :mirror_repeat or :clamp_to_zero.
+fn new_sampler(reply_to: actor_ref, id: int64, filter: atom, mip_filter: atom, address: atom) -> boolean {
+    new_sampler_on(:dangerous_gpu_worker, reply_to, id, filter, mip_filter, address)
+}
+
+fn new_sampler_on(worker: atom, reply_to: actor_ref, id: int64, filter: atom, mip_filter: atom, address: atom) -> boolean {
+    post(worker, :new_sampler, reply_to, id, concat(framed(atom_name(filter)), concat(framed(mip_name(mip_filter)), framed(atom_name(address)))))
 }
 
 // Runs commands in order, and replies when the last is done. value is the time the GPU took, in
 // nanoseconds. One command, or several joined with concat; when one is wrong none is run.
 fn run(reply_to: actor_ref, id: int64, commands: string) -> boolean {
-    post(:run, reply_to, id, commands)
+    run_on(:dangerous_gpu_worker, reply_to, id, commands)
+}
+
+fn run_on(worker: atom, reply_to: actor_ref, id: int64, commands: string) -> boolean {
+    post(worker, :run, reply_to, id, commands)
+}
+
+// The same, but replies :timeout when the commands are not done within timeout_ms milliseconds,
+// with the run's handle as value, for wait or wait_for. The run goes on.
+fn run_for(reply_to: actor_ref, id: int64, commands: string, timeout_ms: int64) -> boolean {
+    run_for_on(:dangerous_gpu_worker, reply_to, id, commands, timeout_ms)
+}
+
+fn run_for_on(worker: atom, reply_to: actor_ref, id: int64, commands: string, timeout_ms: int64) -> boolean {
+    post(worker, :run_for, reply_to, id, concat(framed_int(timeout_ms), commands))
 }
 
 // Starts commands and replies at once. value is the run's handle, for wait.
 fn submit(reply_to: actor_ref, id: int64, commands: string) -> boolean {
-    post(:submit, reply_to, id, commands)
+    submit_on(:dangerous_gpu_worker, reply_to, id, commands)
+}
+
+fn submit_on(worker: atom, reply_to: actor_ref, id: int64, commands: string) -> boolean {
+    post(worker, :submit, reply_to, id, commands)
 }
 
 // Replies when a submitted run is done, as run does, and frees its handle.
 fn wait(reply_to: actor_ref, id: int64, submitted: int64) -> boolean {
-    post(:wait, reply_to, id, framed_int(submitted))
+    wait_on(:dangerous_gpu_worker, reply_to, id, submitted)
+}
+
+fn wait_on(worker: atom, reply_to: actor_ref, id: int64, submitted: int64) -> boolean {
+    post(worker, :wait, reply_to, id, framed_int(submitted))
+}
+
+// The same, but replies :timeout when it is not done within timeout_ms milliseconds; the handle
+// then stays good.
+fn wait_for(reply_to: actor_ref, id: int64, submitted: int64, timeout_ms: int64) -> boolean {
+    wait_for_on(:dangerous_gpu_worker, reply_to, id, submitted, timeout_ms)
+}
+
+fn wait_for_on(worker: atom, reply_to: actor_ref, id: int64, submitted: int64, timeout_ms: int64) -> boolean {
+    post(worker, :wait_for, reply_to, id, concat(framed_int(timeout_ms), framed_int(submitted)))
 }
 
 // Frees whatever the handle names. A run that still uses it is not disturbed.
 fn free(reply_to: actor_ref, id: int64, handle: int64) -> boolean {
-    post(:free, reply_to, id, framed_int(handle))
+    free_on(:dangerous_gpu_worker, reply_to, id, handle)
+}
+
+fn free_on(worker: atom, reply_to: actor_ref, id: int64, handle: int64) -> boolean {
+    post(worker, :free, reply_to, id, framed_int(handle))
 }
 
 // ---- bits -----------------------------------------------------------------------------------
@@ -378,6 +592,110 @@ fn matmul(rows: int64, inner: int64, columns: int64, a: int64, b: int64, target:
     framed(concat(concat(framed("m"), ints3(rows, inner, columns)), ints3(a, b, target)))
 }
 
+// batch products of the same shape, each matrix right after the one before it in its buffer
+fn matmul_batch(batch: int64, rows: int64, inner: int64, columns: int64, a: int64, b: int64, target: int64) -> string {
+    head: string <- concat(concat(framed("n"), framed_int(batch)), ints3(rows, inner, columns));
+    framed(concat(head, ints3(a, b, target)))
+}
+
+// target (rows) = a (rows x columns) times the vector x (columns)
+fn matvec(rows: int64, columns: int64, a: int64, x: int64, target: int64) -> string {
+    framed(concat(concat(framed("v"), ints2(rows, columns)), ints3(a, x, target)))
+}
+
+// Each row of target (rows x columns) is the softmax of that row of source.
+fn softmax(rows: int64, columns: int64, source: int64, target: int64) -> string {
+    framed(concat(concat(framed("q"), ints2(rows, columns)), ints2(source, target)))
+}
+
+// target[0] = the index of the least of count elements, as uint32; the first when several are
+// equal. NaN is passed over; 4294967295 when there is no number.
+fn argmin(count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("g", :argmin, count), ints2(source, target)))
+}
+
+// ... of the greatest
+fn argmax(count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("g", :argmax, count), ints2(source, target)))
+}
+
+// atom_name(:none) is "efficiency" with compiler 999887, so :none is spelled out.
+fn mip_name(m: atom) -> string {
+    case m of {
+        :none -> "none";
+        _: atom -> atom_name(m)
+    }
+}
+
+fn type_letter(t: atom) -> string {
+    case t of {
+        :f32 -> "f";
+        :i32 -> "i";
+        :u32 -> "u";
+        _: atom -> "?"
+    }
+}
+
+fn flag(b: boolean) -> int64 {
+    case b of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+// target[i] = op(source[0], ..., source[i]), or with inclusive false op(source[0], ...,
+// source[i - 1]) and the identity first. type is :f32, :i32 or :u32; op :sum, :product, :min or :max.
+fn scan(type: atom, op: atom, inclusive: boolean, count: int64, source: int64, target: int64) -> string {
+    framed(concat(concat(concat(framed("x"), framed(atom_name(op))), concat(framed(type_letter(type)), framed_int(flag(inclusive)))), concat(framed_int(count), ints2(source, target))))
+}
+
+// Sorts count elements of a buffer in place. type is :f32, :i32 or :u32.
+fn sort(type: atom, descending: boolean, count: int64, keys: int64) -> string {
+    sort_by_key(type, descending, count, keys, 0)
+}
+
+// The same, and moves the 4-byte elements of values as their keys move. Not stable.
+fn sort_by_key(type: atom, descending: boolean, count: int64, keys: int64, values: int64) -> string {
+    head: string <- concat(concat(framed("o"), framed(type_letter(type))), framed_int(flag(descending)));
+    framed(concat(head, ints3(count, keys, values)))
+}
+
+// buffer[i] = i, as uint32, for count elements
+fn indexes(buffer: int64, count: int64) -> string {
+    framed(concat(framed("i"), ints2(count, buffer)))
+}
+
+// target[i] = op(source[i]) for count elements of int32: :neg :abs :square :sign :bit_not
+fn map_i32(op: atom, count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("U", op, count), ints2(source, target)))
+}
+
+// target[i] = op(source[i], n)
+fn map_with_i32(op: atom, count: int64, source: int64, n: int64, target: int64) -> string {
+    framed(concat(named("S", op, count), ints3(word(n), source, target)))
+}
+
+// target[i] = op(a[i], b[i]): :add :sub :mul :div :rem :min :max :bit_and :bit_or :bit_xor
+// :shift_left :shift_right
+fn zip_i32(op: atom, count: int64, a: int64, b: int64, target: int64) -> string {
+    framed(concat(named("B", op, count), ints3(a, b, target)))
+}
+
+// target[0] = the :sum, :product, :min or :max of count elements of int32
+fn reduce_i32(op: atom, count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("R", op, count), ints2(source, target)))
+}
+
+// target[i] = source[i] in another type: :f32_to_i32, :f32_to_u32, :i32_to_f32, :u32_to_f32
+fn convert(op: atom, count: int64, source: int64, target: int64) -> string {
+    framed(concat(named("k", op, count), ints2(source, target)))
+}
+
+// Makes every mip level of a texture from its level 0.
+fn generate_mipmaps(texture: int64) -> string {
+    framed(concat(framed("h"), framed_int(texture)))
+}
+
 // ---- bindings -------------------------------------------------------------------------------
 
 // [[buffer(index)]] is a buffer, from byte offset on.
@@ -403,6 +721,16 @@ fn bind_i32(index: int64, n: int64) -> string {
 // [[texture(index)]] is a texture.
 fn bind_texture(index: int64, texture: int64) -> string {
     concat(framed("t"), ints2(index, texture))
+}
+
+// [[texture(index)]] is one mip level of a texture.
+fn bind_texture_level(index: int64, texture: int64, level: int64) -> string {
+    concat(framed("l"), ints3(index, texture, level))
+}
+
+// [[sampler(index)]] is a sampler.
+fn bind_sampler(index: int64, sampler: int64) -> string {
+    concat(framed("z"), ints2(index, sampler))
 }
 
 // [[threadgroup(index)]] is byte_count bytes for each threadgroup.
@@ -528,6 +856,12 @@ fn op_name(code: int64) -> atom {
         16 -> :submit;
         17 -> :wait;
         18 -> :free;
+        19 -> :wait_for;
+        20 -> :run_for;
+        21 -> :new_sampler;
+        22 -> :new_texture_of;
+        23 -> :write_texture_level;
+        24 -> :read_texture_level;
         _: int64 -> :unknown
     }
 }
@@ -545,6 +879,7 @@ fn error_name(code: int64) -> atom {
         8 -> :gpu_error;
         9 -> :io_error;
         10 -> :unsupported;
+        11 -> :timeout;
         _: int64 -> :bad_reply
     }
 }
@@ -615,6 +950,11 @@ fn device_of(info: string) -> { name: string, apple_family: int64, max_buffer_by
 // The info of a :kernel reply.
 fn kernel_of(info: string) -> { max_group_threads: int64, simd_width: int64, group_memory_bytes: int64 } {
     { max_group_threads: info_int(info, 0), simd_width: info_int(info, 1), group_memory_bytes: info_int(info, 2) }
+}
+
+// The info of a :load_file reply: how many bytes the buffer holds.
+fn length_of(info: string) -> int64 {
+    info_int(info, 0)
 }
 
 // Which command a failed :run or :submit stopped at, counting from 1; 0 when it was not one.
