@@ -117,13 +117,48 @@ fn ask_second(id: int64, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: 
     }
 }
 
-// The last step reads 4 MB and the one after it, sent by the client, writes them back.
+fn shuffled() -> string {
+    sequence proc[mem(normal)]
+        xs: List[float64, mem(normal)] <- [3.0, 1.0, 2.0, 5.0, 4.0]
+    produces
+        pure floats(xs)
+    end
+}
+
+// From 43 on: what 0.2 added. 43 to 47 go to a second worker.
+fn ask_third(id: int64, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }) -> boolean {
+    case id of {
+        43 -> gpu@buffer_of_on(:dangerous_gpu_worker_2, me, id, shuffled());
+        44 -> gpu@new_buffer_on(:dangerous_gpu_worker_2, me, id, 20);
+        45 -> gpu@run_on(:dangerous_gpu_worker_2, me, id, both(gpu@indexes(s.k, 5), gpu@sort_by_key(:f32, true, 5, s.a, s.k)));
+        46 -> gpu@read_on(:dangerous_gpu_worker_2, me, id, s.k, 0, 20);
+        47 -> gpu@read_on(:dangerous_gpu_worker_2, me, id, s.b, 0, 4);
+        48 -> gpu@run(me, id, gpu@scan(:f32, :sum, true, 5, s.b, s.c));
+        49 -> gpu@read(me, id, s.c, 0, 20);
+        50 -> gpu@run(me, id, gpu@argmax(5, s.b, s.c));
+        51 -> gpu@read(me, id, s.c, 0, 4);
+        52 -> gpu@run(me, id, both(gpu@convert(:f32_to_i32, 5, s.b, s.c), gpu@map_with_i32(:shift_left, 5, s.c, 2, s.c)));
+        53 -> gpu@read(me, id, s.c, 0, 20);
+        54 -> gpu@run_for(me, id, gpu@softmax(1, 5, s.b, s.c), 60000);
+        55 -> gpu@read(me, id, s.c, 0, 20);
+        56 -> gpu@new_sampler(me, id, :linear, :none, :repeat);
+        57 -> gpu@new_texture_of(me, id, gpu@texture_shape(:rgba8unorm, :texture2d, 8, 4, 1, 0));
+        58 -> gpu@run(me, id, gpu@generate_mipmaps(s.lib));
+        59 -> gpu@read_texture_level(me, id, s.lib, 3, 0);
+        _: int64 -> gpu@wait_for(me, case gpu@device_info_on(:dangerous_gpu_worker_9, me, 99) of { true -> 61; false -> 60 }, 12345, 0)
+    }
+}
+
+// Step 41 reads 4 MB and the one after it, sent by the client, writes them back.
 fn ask(id: int64, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, path: string) -> boolean {
     case id < 21 of {
         true -> ask_first(id, me, s);
         false -> case id < 41 of {
             true -> ask_second(id, me, s, path);
-            false -> gpu@read(me, id, s.x, 0, 4194304)
+            false -> case id == 41 of {
+                true -> gpu@read(me, id, s.x, 0, 4194304);
+                false -> ask_third(id, me, s)
+            }
         }
     }
 }
@@ -179,10 +214,30 @@ fn verify_second(r: { id: int64, op: atom, ok: boolean, error: atom, value: int6
     }
 }
 
+fn verify_third(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id of {
+        46 -> check("sort_by_key on a second worker", gpu@u32_at(r.data, 0) == 3 and gpu@u32_at(r.data, 1) == 4 and gpu@u32_at(r.data, 2) == 0 and gpu@u32_at(r.data, 3) == 2 and gpu@u32_at(r.data, 4) == 1);
+        47 -> check("a handle of another worker", failed_as(r, :bad_handle));
+        49 -> check("scan", has(r.data, 0, 1.0) and has(r.data, 2, 6.0) and has(r.data, 4, 15.0));
+        51 -> check("argmax", gpu@u32_at(r.data, 0) == 4);
+        53 -> check("convert and map_with_i32", gpu@i32_at(r.data, 0) == 4 and gpu@i32_at(r.data, 4) == 20);
+        54 -> check("run_for in time", r.ok and r.value > 0);
+        55 -> check("softmax", gpu@f32_at(r.data, 4) > 0.63 and gpu@f32_at(r.data, 4) < 0.64 and gpu@f32_at(r.data, 0) < gpu@f32_at(r.data, 1));
+        56 -> check("new_sampler", r.ok and r.value > 0);
+        59 -> check("read_texture_level", r.ok and length_bytes(r.data) == 4);
+        60 -> check("wait_for a handle that is not", failed_as(r, :bad_handle));
+        61 -> check("an unknown worker is not sent to", false);
+        _: int64 -> check(concat("request ", gpu@decimal(r.id)), r.ok and r.error_text == "")
+    }
+}
+
 fn verify(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
     case r.id < 21 of {
         true -> verify_first(r);
-        false -> verify_second(r)
+        false -> case r.id < 43 of {
+            true -> verify_second(r);
+            false -> verify_third(r)
+        }
     }
 }
 
@@ -201,6 +256,9 @@ fn kept(id: int64, v: int64, s: { a: int64, b: int64, c: int64, lib: int64, k: i
         26 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
         32 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
         39 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: v, good: good };
+        43 -> { a: v, b: s.b, c: s.c, lib: s.lib, k: s.k, x: s.x, good: good };
+        44 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: v, x: s.x, good: good };
+        57 -> { a: s.a, b: s.b, c: s.c, lib: v, k: s.k, x: s.x, good: good };
         _: int64 -> { a: s.a, b: s.b, c: s.c, lib: s.lib, k: s.k, x: s.x, good: good }
     }
 }
@@ -217,7 +275,8 @@ fn finish(good: boolean) -> boolean {
 fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean }, path: string) -> boolean {
     case r.id of {
         41 -> gpu@write(me, 42, s.x, 0, r.data);
-        42 -> finish(s.good);
+        60 -> finish(s.good);
+        61 -> finish(s.good);
         _: int64 -> ask(r.id + 1, me, s, path)
     }
 }
@@ -269,6 +328,7 @@ fn main() -> int64 {
         rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
         _: atom <- register_failure_reporter(rep);
         _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _w2: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker_2, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
         now: int64 <- current_time();
         path: string <- concat("/tmp/silica-gpu-test-", gpu@decimal(now));
         s: { a: int64, b: int64, c: int64, lib: int64, k: int64, x: int64, good: boolean } <- { a: 0, b: 0, c: 0, lib: 0, k: 0, x: 0, good: true };

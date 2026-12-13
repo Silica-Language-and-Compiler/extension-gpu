@@ -13,7 +13,7 @@
 
 [package]
 name = "gpu"           # the repository and release zip name, less "extension-"
-version = "0.1.0"                  # the lowest version the next release may take (see README)
+version = "0.2.0"                  # the lowest version the next release may take (see README)
 description = "GPU compute from Silica on a Mac: buffers, textures, kernels in Metal Shading Language, and ready-made float32 and matrix operations, through a C wrapper."
 license = "Apache-2.0"
 repository = "Silica-Language-and-Compiler/extension-gpu"   # GitHub owner/name

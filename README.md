@@ -16,10 +16,12 @@ operations on `float32` buffers and matrices.
 | | |
 |---|---|
 | Buffers | make, write, read, copy, fill, load from and save to a file |
-| Kernels | compile from source or load a `.metallib`; function constants; 1D, 2D and 3D grids; threadgroup memory |
-| Textures | 2D and 3D, in eight formats |
-| Ready-made | 16 functions of one number, 9 of two, `axpy`, `dot`, sum, product, minimum, maximum, transpose, matrix product |
-| Running | many commands in one run, submitted runs, GPU times |
+| Kernels | compile from source or load a `.metallib`; function constants; 1D, 2D and 3D grids; threadgroup memory; samplers |
+| Textures | 2D, 2D arrays and 3D, in eight formats, with mip levels; mipmaps made on the GPU |
+| Ready-made, `float32` | 16 functions of one number, 9 of two, `axpy`, `dot`, sum, product, minimum, maximum, argmin, argmax, softmax, transpose, matrix product (also batched), matrix-vector product |
+| Scans and sorts | prefix sum, product, minimum and maximum; sort, and sort by key, of `float32`, `int32` and `uint32` |
+| Ready-made, `int32` | arithmetic, bitwise operations and shifts, reductions, conversions to and from `float32` |
+| Running | many commands in one run, submitted runs, timeouts, GPU times, up to eight workers side by side |
 
 macOS only: it is made on Metal, through a C wrapper
 (`src/dangerous_exposure_source/gpu/silica_gpu.c`). Metal ends a program that calls it wrongly, so
