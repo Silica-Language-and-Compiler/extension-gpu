@@ -116,8 +116,41 @@ fn number_tests() -> int64 {
     end
 }
 
+// f32_bytes rounds a float64 to the nearest float32, and f32_list gives that float32 back as a
+// float64. Both are given as bits, so that no literal is rounded on the way in.
+fn rounds(bits: int64, word: int64, back: int64) -> boolean {
+    sequence proc[mem(normal)]
+        xs: List[float64, mem(normal)] <- [float64_of_bits(bits)];
+        fb: string <- gpu@f32_bytes(xs)
+    produces
+        pure (gpu@u32_at(fb, 0) == word) and (first_bits(gpu@f32_list(fb)) == back)
+    end
+}
+
+fn first_bits(xs: List[float64, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[float64, mem(normal)] -> 1;
+        [h: float64, _t: List[float64, mem(normal)]] -> float64_bits(h)
+    }
+}
+
+fn rounding_tests() -> int64 {
+    r1: int64 <- check("float32 of float64: a tenth", rounds(4591870180066957722, 1036831949, 4591870180174331904));
+    r2: int64 <- check("float32 of float64: past the largest", rounds(5190260616003865117, 2139095040, 9218868437227405312));
+    r3: int64 <- check("float32 of float64: below the smallest normal", rounds(4008604054463141788, 71362, 4008604028031205376));
+    r4: int64 <- check("float32 of float64: a tie goes to even", rounds(4715268810125344768, 1266679808, 4715268809856909312));
+    r5: int64 <- check("float32 of float64: a tie goes up to even", rounds(4715268810662215680, 1266679810, 4715268810930651136));
+    r6: int64 <- check("float32 of float64: too small", rounds(3918770277926589793, 0, 0));
+    r7: int64 <- check("float32 of float64: the tie under infinity", rounds(5183643170835005440, 2139095040, 9218868437227405312));
+    r8: int64 <- check("float32 of float64: the smallest", rounds(3936146074321813504, 1, 3936146074321813504));
+    r9: int64 <- check("float32 of float64: under half the smallest", rounds(3931634128487552362, 0, 0));
+    r10: int64 <- check("float32 of float64: rounds up to the smallest normal", rounds(4039728865214464000, 8388608, 4039728865751334912));
+    r11: int64 <- check("float32 of float64: negative", rounds(0 - 4611123068473966592, 3222274048, 0 - 4611123068473966592));
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11
+}
+
 fn main() -> atom {
-    case reply_tests() + broken_tests() + info_tests() + text_tests() + number_tests() + newer_tests() of {
+    case reply_tests() + broken_tests() + info_tests() + text_tests() + number_tests() + rounding_tests() + newer_tests() of {
         0 -> :ok;
         _: int64 -> :error
     }
