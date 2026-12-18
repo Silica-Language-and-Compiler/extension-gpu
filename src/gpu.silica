@@ -1058,13 +1058,108 @@ fn push_i32(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)]
     push_word(word(x), acc)
 }
 
+// ---- float64 to the bits of a float32 and back ----------------------------------------------
+//
+// Silica has no data type conversions, so the rounding is done here on the bits, in integers.
+
+fn pow2(n: int64) -> int64 {
+    case n <= 0 of {
+        true -> 1;
+        false -> 2 * pow2(n - 1)
+    }
+}
+
+// sig / step to the nearest whole number, a tie to the even one. step is a power of two, 2 or more.
+fn round_div(sig: int64, step: int64) -> int64 {
+    keep: int64 <- sig / step;
+    left: int64 <- sig % step;
+    half: int64 <- step / 2;
+    case (left > half) or ((left == half) and (keep % 2 == 1)) of {
+        true -> keep + 1;
+        false -> keep
+    }
+}
+
+// A finite float64 that is not zero, as float32 bits without the sign. ef is the float32
+// exponent field it would take and sig its 53 bit significand. A carry out of the rounding
+// runs into the exponent, which is the right answer, up to infinity.
+fn f32_finite(ef: int64, sig: int64) -> int64 {
+    case ef >= 255 of {
+        true -> 2139095040;
+        false -> case ef >= 1 of {
+            true -> (ef - 1) * 8388608 + round_div(sig, 536870912);
+            false -> case ef + 24 < 0 of {
+                true -> 0;
+                false -> round_div(sig, pow2(30 - ef))
+            }
+        }
+    }
+}
+
+// The 63 bits of a float64 under its sign, as the 31 bits of the nearest float32 under its sign.
+fn f32_magnitude(mag: int64) -> int64 {
+    e: int64 <- mag / 4503599627370496;
+    m: int64 <- mag % 4503599627370496;
+    case e == 2047 of {
+        true -> case m == 0 of {
+            true -> 2139095040;
+            false -> 2143289344 + (m / 536870912) % 4194304
+        };
+        false -> case e == 0 of {
+            true -> 0;
+            false -> f32_finite(e - 896, m + 4503599627370496)
+        }
+    }
+}
+
+// The 32 bits of the float32 nearest to x, a tie going to the even one, as C rounds.
+fn f32_word_of_f64(x: float64) -> int64 {
+    b: int64 <- float64_bits(x);
+    case b < 0 of {
+        true -> 2147483648 + f32_magnitude((b + 9223372036854775807) + 1);
+        false -> f32_magnitude(b)
+    }
+}
+
+// A float32 below the smallest normal one, m its 23 bits, as float64 bits: m is doubled until
+// its top bit is the leading one.
+fn f64_subnormal(m: int64, expo: int64) -> int64 {
+    case m >= 8388608 of {
+        true -> expo * 4503599627370496 + (m - 8388608) * 536870912;
+        false -> f64_subnormal(m * 2, expo - 1)
+    }
+}
+
+// A float32's exponent field e and 23 bits m, as the 63 bits of the same float64 under its sign.
+fn f64_magnitude(e: int64, m: int64) -> int64 {
+    case e == 255 of {
+        true -> 9218868437227405312 + m * 536870912;
+        false -> case e == 0 of {
+            true -> case m == 0 of {
+                true -> 0;
+                false -> f64_subnormal(m, 897)
+            };
+            false -> (e + 896) * 4503599627370496 + m * 536870912
+        }
+    }
+}
+
+// The float64 equal to the float32 whose 32 bits are w. Every float32 is a float64 exactly.
+fn f64_of_f32_word(w: int64) -> float64 {
+    mag: int64 <- f64_magnitude((w / 8388608) % 256, w % 8388608);
+    case w >= 2147483648 of {
+        true -> float64_of_bits((mag - 9223372036854775807) - 1);
+        false -> float64_of_bits(mag)
+    }
+}
+
 fn push_f64(x: float64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
-    push_word(f32_word(float64_to_float32(x)), acc)
+    push_word(f32_word_of_f64(x), acc)
 }
 
 // Element i of data, which is float32, as float64.
 fn f64_at(data: string, i: int64) -> float64 {
-    float32_to_float64(f32_at(data, i))
+    f64_of_f32_word(u32_at(data, i))
 }
 
 fn i32_reverse(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {

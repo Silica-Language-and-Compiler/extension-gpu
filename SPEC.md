@@ -300,3 +300,4 @@ A reply that could not be made for want of memory is an empty `raw`, which decod
 | 0.1.0 | First release |
 | 0.1.1 | A kernel whose buffer holds pointers is refused, as §3.4 said. 0.1.0 made it, and it then ran with addresses that mean nothing |
 | 0.2.0 | `scan`, `sort`, `sort_by_key`, `indexes`, `argmin`, `argmax`, `softmax`, `matvec`, `matmul_batch`, the `int32` commands and `convert`. Textures with mip levels and arrays, `generate_mipmaps`, `read_texture_level`, `write_texture_level`, `bind_texture_level`; samplers, and arrays of textures or samplers, in kernels. `run_for`, `wait_for` and `:timeout`. Every request with `_on`, for up to eight workers. `length_of` |
+| 0.2.1 | `f32_bytes` and `f32_list` round on the bits, in integers. They called `float64_to_float32` and `float32_to_float64`, which the compiler no longer has, so 0.2.0 does not compile with a compiler newer than 2026-12-15. What they answer is the same |
